@@ -1,0 +1,14 @@
+# local/private input: jamais versionar links de partilha, Excel, tokens ou nomes pessoais
+private/
+.env
+.env.*
+*.keystore
+*.jks
+local.properties
+.gradle/
+.kotlin/
+**/build/
+__pycache__/
+.idea/
+*.iml
+*.log

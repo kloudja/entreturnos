@@ -1,0 +1,48 @@
+name: Android
+
+on:
+  push:
+    branches: [android]
+    tags: ['android-v*']
+  pull_request:
+    branches: [android]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK components
+        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - name: Test source discovery
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Test, lint and build
+        run: ./gradlew --no-daemon :parser:check :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
+      - name: Verify release contents
+        env:
+          APK: app/build/outputs/apk/release/app-release-unsigned.apk
+        run: |
+          python3 -B scripts/check-release-apk.py "$APK"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            aapt="$ANDROID_HOME/build-tools/35.0.0/aapt"
+            version=$("$aapt" dump badging "$APK" | sed -n "s/^package: .*versionName='\([^']*\)'.*$/\1/p")
+            test -n "$version"
+            test "$GITHUB_REF_NAME" = "android-v$version"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type == 'tag'
+        with:
+          name: entreturnos-unsigned
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 7

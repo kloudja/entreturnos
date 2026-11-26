@@ -1,0 +1,24 @@
+<resources>
+    <item type="color" name="entreturnos_primary">@color/entreturnos_clinical_blue_light</item>
+    <color name="entreturnos_on_primary">#092B35</color>
+    <item type="color" name="entreturnos_inverse_primary">@color/entreturnos_clinical_blue</item>
+    <color name="entreturnos_background">#0F1923</color>
+    <color name="entreturnos_surface">#172A38</color>
+    <style name="Theme.EntreTurnos" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/entreturnos_background</item>
+        <item name="android:colorBackgroundFloating">@color/entreturnos_surface</item>
+        <item name="android:colorAccent">@color/entreturnos_primary</item>
+        <item name="android:textColorPrimaryInverse">@color/entreturnos_on_primary</item>
+        <item name="android:textColorSecondaryInverse">@color/entreturnos_on_primary</item>
+        <item name="android:datePickerStyle">@style/Widget.EntreTurnos.DatePicker</item>
+        <item name="android:timePickerStyle">@style/Widget.EntreTurnos.TimePicker</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+    <style name="Widget.EntreTurnos.DatePicker" parent="android:style/Widget.Material.DatePicker">
+        <item name="android:headerBackground">@color/entreturnos_background</item>
+    </style>
+    <style name="Widget.EntreTurnos.TimePicker" parent="android:style/Widget.Material.TimePicker">
+        <item name="android:headerBackground">@color/entreturnos_background</item>
+        <item name="android:numbersBackgroundColor">@color/entreturnos_background</item>
+    </style>
+</resources>
