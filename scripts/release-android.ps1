@@ -41,10 +41,10 @@ function Get-AndroidVersion([string]$Commit) {
 
 function Push-AndroidRelease([string]$Commit, [string]$Tag, [string]$TagCommit = $Commit) {
     $tagRef = "refs/tags/$Tag"
-    $tagCommit = & git rev-parse --verify --quiet "$tagRef^{commit}"
+    $existingTagCommit = & git rev-parse --verify --quiet "$tagRef^{commit}"
     if ($LASTEXITCODE -ne 0) {
         Invoke-Checked git tag $Tag $TagCommit
-    } elseif ($tagCommit -ne $TagCommit) {
+    } elseif ($existingTagCommit -ne $TagCommit) {
         throw "$Tag already points to another commit."
     }
     Invoke-Checked git push --atomic origin "${Commit}:refs/heads/android" "${tagRef}:$tagRef"

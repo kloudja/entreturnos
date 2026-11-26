@@ -20,6 +20,14 @@ fun interface OfficialDownloader {
     suspend fun fetch(url: String, destination: File, validators: Validators?): Download
 }
 
+internal fun isSharePointLink(value: String): Boolean {
+    if (value.length > 8192) return false
+    val uri = runCatching { URI(value) }.getOrNull() ?: return false
+    val host = uri.host.orEmpty().lowercase()
+    return uri.scheme.equals("https", ignoreCase = true) && uri.userInfo == null && (uri.port == -1 || uri.port == 443) &&
+        (host == "1drv.ms" || host.endsWith(".sharepoint.com")) && uri.rawPath.orEmpty().trim('/').isNotEmpty()
+}
+
 /** Only GET. Fresh anonymous server cookies per attempt; no global/browser cookie store. */
 class HttpsOfficialDownloader(
     private val open: (URL) -> HttpsURLConnection = { it.openConnection() as HttpsURLConnection },
@@ -32,9 +40,8 @@ class HttpsOfficialDownloader(
             val active = AtomicReference<HttpsURLConnection?>()
             continuation.invokeOnCancellation { active.get()?.disconnect() }
             try {
+                if (!isSharePointLink(url)) throw FetchFailure("address")
                 val initial = URI(url)
-                val host = initial.host.orEmpty().lowercase()
-                if (host != "1drv.ms" && !host.endsWith(".sharepoint.com")) throw FetchFailure("address")
                 val query = initial.rawQuery.orEmpty().split('&').filter { it.isNotEmpty() && !it.substringBefore('=').equals("download", true) }
                 var current = URI(initial.toString().substringBefore('?').substringBefore('#') + "?" + (query + "download=1").joinToString("&"))
                 val cookies = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
@@ -47,7 +54,7 @@ class HttpsOfficialDownloader(
                 }
                 var answer: Download? = null
                 for (hop in 0..8) {
-                    if (current.scheme != "https" || current.userInfo != null || current.host == null) throw FetchFailure("address")
+                    if (!current.scheme.equals("https", ignoreCase = true) || current.userInfo != null || current.host == null) throw FetchFailure("address")
                     val connection = open(current.toURL())
                     active.set(connection)
                     try {
@@ -103,13 +110,13 @@ class HttpsOfficialDownloader(
     }
 }
 
-fun fetchMessage(reason: String?): String? = when (reason) {
+fun fetchMessage(reason: String?, hasCopy: Boolean): String? = when (reason) {
     null -> null
-    "http401", "http403" -> "O acesso a esta escala foi recusado. Mantivemos a cópia guardada."
-    "http404" -> "A escala já não está disponível neste endereço. Mantivemos a cópia guardada."
+    "http401", "http403" -> "O acesso a esta escala foi recusado."
+    "http404" -> "A escala já não está disponível neste endereço."
     "timeout" -> "A ligação demorou demasiado. Pode tentar novamente."
-    "invalid", "invalid304", "size" -> "O ficheiro recebido não pôde ser lido. Mantivemos a cópia guardada."
-    "cancelled", "interrupted" -> "A obtenção foi interrompida. Mantivemos a cópia guardada."
-    "storage" -> "Não foi possível guardar uma nova cópia. Os dados anteriores foram preservados."
+    "invalid", "invalid304", "size" -> "O ficheiro recebido não pôde ser lido."
+    "cancelled", "interrupted" -> "A obtenção foi interrompida."
+    "storage" -> "Não foi possível guardar a escala no telemóvel."
     else -> "Não foi possível obter esta escala. Verifique a ligação e tente novamente."
-}
+}?.let { if (hasCopy) "$it Pode continuar a consultar a cópia guardada." else it }

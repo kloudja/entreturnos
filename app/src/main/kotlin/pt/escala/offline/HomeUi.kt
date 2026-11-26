@@ -37,6 +37,7 @@ internal fun HomeScreen(
     reset: () -> Unit,
     openDate: (LocalDate) -> Unit = {},
     header: (@Composable () -> Unit)? = null,
+    configureSources: () -> Unit = {},
 ) {
     val preferences = state.settings
     val month = preferences.month
@@ -86,7 +87,13 @@ internal fun HomeScreen(
     ) {
         if (header != null) item(key = "header") { header() }
         if (preferences.synthetic) item(key = "test-notice") { TestNotice(state) }
-        if (state.error == null || next.isNotEmpty()) item(key = "next-shift") {
+        if (state.needsSources) item(key = "sources-needed") {
+            Panel {
+                PageTitle("Configure a sua escala", "Adicione o link do SharePoint e o seu nome na escala de cada local onde trabalha.")
+                Button(onClick = configureSources, modifier = Modifier.testTag("home-configure-sources")) { Text("Configurar fontes") }
+            }
+        }
+        if (!state.needsSources && (state.error == null || next.isNotEmpty())) item(key = "next-shift") {
             NextShiftCard(
                 shifts = next,
                 settings = preferences,
@@ -119,7 +126,7 @@ internal fun HomeScreen(
                 }
             }
         }
-        item(key = "month") { MonthControls(month, !state.loading, onMonth, choose) }
+        if (!state.needsSources) item(key = "month") { MonthControls(month, !state.loading, onMonth, choose) }
         if (!state.loading && state.snapshot != null && (state.error == null || entries.isNotEmpty())) {
             if (totals != null) {
                 item(key = "summary") { MonthSummary(totals) }

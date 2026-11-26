@@ -106,10 +106,11 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
     }
 }
 
-@Composable fun EscalaUi(state: ScreenState, onMonth: (YearMonth) -> Unit, onNames: (String, String) -> Unit,
+@Composable internal fun EscalaUi(state: ScreenState, onMonth: (YearMonth) -> Unit, onNames: (String, String) -> Unit,
     onDemo: (DemoScenario) -> Unit, onRefresh: () -> Unit, onRates: (Long, Long) -> Unit, onCancelRefresh: () -> Unit = {},
     onPlace:(Int,PlacePreference)->Unit={_,_->},onPrice:(Int?,Long,LocalDate?,Boolean)->Unit={_,_,_,_->},onShift:(Shift,ShiftEdit)->Unit={_,_->},now:Instant=Instant.now(),
-    appearance: AppAppearance = AppAppearance.LIGHT, onAppearance: (AppAppearance) -> Unit = {}) {
+    appearance: AppAppearance = AppAppearance.LIGHT, onAppearance: (AppAppearance) -> Unit = {},
+    onConfigureSources: (List<ScheduleSourceInput>) -> Unit = {}) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var page by rememberSaveable { mutableStateOf("main") }
     var source by rememberSaveable { mutableStateOf<String?>(null) }
@@ -151,7 +152,9 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
             priceTarget!=-1 -> priceTarget=-1
             editSource != 0 -> editSource = 0; showMonth -> showMonth = false
             editingPlace!=0 -> { savedEditors.removeState("place-$editingPlace"); editingPlace=0 }
-            source != null -> source = null; page != "main" -> page = "main"
+            source != null -> source = null
+            page == "sources" -> page = if (tab == 1) "data" else "main"
+            page != "main" -> page = "main"
             else -> { tab = 0; calendarPreviewMonth = null; requestedCalendarDate = null }
         }
     }
@@ -168,7 +171,8 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
     }
     val syncText=when { state.refreshing -> "A atualizar escalas…"; feedback && state.syncFeedback!=null -> state.syncFeedback
         else -> lastUpdate }
-    val canRefresh = selectedShift == null && !state.loading && !state.refreshing &&
+    val canRefresh = selectedShift == null && page != "sources" && !state.loading && !state.refreshing &&
+        (state.hasOnlineSources || state.settings.synthetic || state.settings.scenario == DemoScenario.READ_ERROR) &&
         !calendarState.busy && (1..2).any { state.settings.enabled("source-$it") }
     CompositionLocalProvider(LocalPlaceState provides state.settings.configuration()) {
     Scaffold(containerColor = MaterialTheme.colorScheme.background, snackbarHost = { SnackbarHost(snacks) },
@@ -246,6 +250,7 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
                 source != null -> savedScreens.SaveableStateProvider("details-$source") {
                     WorkPlaceScreen(state, source!!, now, { selectedShift = it.stableId }, openCalendar)
                 }
+                page == "sources" -> SourceSettingsScreen(state, back, onConfigureSources)
                 tab == 0 -> savedScreens.SaveableStateProvider("home") {
                     HomeScreen(
                         state, now, onMonth, { showMonth = true }, { source = it }, { tab = 1 },
@@ -255,7 +260,8 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
                             calendarPreviewMonth = YearMonth.from(date).toString()
                             tab = 2
                         },
-                        header = { ScheduleHeader(syncText, state.refreshing, canRefresh, feedback, onRefresh) }
+                        header = { ScheduleHeader(syncText, state.refreshing, canRefresh, feedback, onRefresh) },
+                        configureSources = { page = "sources" }
                     )
                 }
                 tab == 2 -> savedScreens.SaveableStateProvider("shift-calendar") {
@@ -266,7 +272,7 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
                         month = shownCalendarMonth
                     )
                 }
-                page == "data" -> DataScreen(state, onRefresh, onCancelRefresh)
+                page == "data" -> DataScreen(state, onRefresh, onCancelRefresh) { page = "sources" }
                 page == "notices" -> PersonalNoticesScreen(state)
                 page == "records" -> PrivateRecordsScreen(state) { selectedShift=it.stableId }
                 page == "tests" -> TestingScreen(state, { onDemo(it); tab = 0; page = "main" })
@@ -364,10 +370,13 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
         }
     }
 }
-@Composable private fun DataScreen(state: ScreenState, refresh: () -> Unit, cancel: () -> Unit) {
+@Composable private fun DataScreen(state: ScreenState, refresh: () -> Unit, cancel: () -> Unit, configure: () -> Unit) {
     LazyColumn(Modifier.widthIn(max = ScreenSpacing.maxWidth).fillMaxSize().testTag("data-list"), contentPadding = PaddingValues(ScreenSpacing.gutter), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { PageTitle("Escalas consultadas", "Os ficheiros de origem são sempre apenas de leitura.") }
         item { Panel { Text(if (state.settings.synthetic) "Está num teste com dados fictícios." else "Consulta cópias das escalas oficiais. Ao abrir a app, tentamos obter versões recentes pela internet."); Text("Os ficheiros oficiais nunca são alterados. Sem ligação, pode consultar a última cópia guardada.", style = MaterialTheme.typography.bodyMedium) } }
+        if (!state.settings.synthetic && state.settings.scenario != DemoScenario.READ_ERROR) item {
+            SettingsRow(R.drawable.ic_files, "Configurar fontes", "Links de leitura do SharePoint ou OneDrive", "open-sources", action = configure)
+        }
         state.snapshot?.sources.orEmpty().forEach { source -> item {
             Panel {
                 Text(state.settings.placeName(source.id), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -375,7 +384,7 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
                 source.confirmedAt?.let { DetailValue("Origem confirmada",timestamp(it)) }
                 source.downloadedAt?.let { DetailValue(if(source.confirmedAt==null) "Cópia obtida no PC" else "Cópia obtida",timestamp(it)) }
                 DetailValue("Cópia no dispositivo",if (source.cachedAt > 0) timestamp(source.cachedAt) else "Ainda sem cópia legível")
-                fetchMessage(source.fetchError)?.let { Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                fetchMessage(source.fetchError, source.cachedAt > 0)?.let { Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
             }
         } }
         item { Panel {
@@ -386,6 +395,46 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
             if (!state.hasOnlineSources) Text("A obtenção online requer que as fontes estejam configuradas neste telemóvel.")
             state.lastReadAt?.let { DetailValue("Última leitura",timestamp(it)) }
         } }
+    }
+}
+
+@Composable private fun SourceSettingsScreen(state: ScreenState, close: () -> Unit, save: (List<ScheduleSourceInput>) -> Unit) {
+    val initialSaveCount = rememberSaveable { state.sourcesSaved }
+    val initialLink1 = rememberSaveable { state.sourceLinks.getOrNull(0).orEmpty() }
+    val initialLink2 = rememberSaveable { state.sourceLinks.getOrNull(1).orEmpty() }
+    val initialName1 = rememberSaveable { state.settings.name1 }
+    val initialName2 = rememberSaveable { state.settings.name2 }
+    var link1 by rememberSaveable { mutableStateOf(initialLink1) }
+    var link2 by rememberSaveable { mutableStateOf(initialLink2) }
+    var name1 by rememberSaveable { mutableStateOf(initialName1) }
+    var name2 by rememberSaveable { mutableStateOf(initialName2) }
+    val focus = androidx.compose.ui.platform.LocalFocusManager.current
+    LaunchedEffect(state.sourcesSaved) { if (state.sourcesSaved != initialSaveCount) close() }
+    val sources = listOf(ScheduleSourceInput(link1, name1), ScheduleSourceInput(link2, name2))
+    val changed = link1.trim() != initialLink1 || link2.trim() != initialLink2
+    LazyColumn(Modifier.widthIn(max = ScreenSpacing.maxWidth).fillMaxSize().imePadding().testTag("source-setup"),
+        contentPadding = PaddingValues(ScreenSpacing.gutter), verticalArrangement = Arrangement.spacedBy(ScreenSpacing.content)) {
+        item { PageTitle("Configurar fontes", "Cole o link de leitura do ficheiro Excel de pelo menos um local. O link tem de abrir sem iniciar sessão.") }
+        item { SourceFields(1, link1, { link1 = it }, name1, { name1 = it }, initialName1.isBlank(), state.savingSources) }
+        item { SourceFields(2, link2, { link2 = it }, name2, { name2 = it }, initialName2.isBlank(), state.savingSources) }
+        item {
+            Button(onClick = { focus.clearFocus(); save(sources) }, enabled = !state.savingSources && changed && validScheduleSources(sources),
+                modifier = Modifier.testTag("save-sources")) { Text(if (state.savingSources) "A guardar…" else "Guardar e obter escalas") }
+        }
+    }
+}
+
+@Composable private fun SourceFields(id: Int, link: String, onLink: (String) -> Unit, name: String, onName: (String) -> Unit,
+                                     askName: Boolean, saving: Boolean) {
+    val invalidLink = link.isNotBlank() && !isSharePointLink(link.trim())
+    Panel {
+        Text(label("source-$id"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+        OutlinedTextField(link, onLink, Modifier.fillMaxWidth().testTag("source-link-$id"), enabled = !saving, singleLine = true,
+            label = { Text("Link do Excel") }, isError = invalidLink,
+            supportingText = if (invalidLink) ({ Text("Use um link HTTPS do SharePoint ou OneDrive.") }) else null,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
+        if (askName) OutlinedTextField(name, onName, Modifier.fillMaxWidth().testTag("source-name-$id"), enabled = !saving, singleLine = true,
+            label = { Text("Nome exato na escala") }, supportingText = { Text("Como aparece no ficheiro Excel.") })
     }
 }
 @Composable private fun PersonalNoticesScreen(state: ScreenState) {

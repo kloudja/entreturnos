@@ -38,6 +38,55 @@ class SyncTest {
     // The DataStore delegate is shared by Robolectric sandboxes on the desktop.
     @After fun restoreRates() = runBlocking { Preferences(context).rates(1600, 1600) }
 
+    @Test fun cleanInstallConfiguresOneSourceAndDownloadsItsFirstWorkbookWithoutASeed() = runBlocking {
+        val link = "$url&source=1"
+        val repository = LocalRepository(context, OfficialDownloader { address, file, validators ->
+            assertEquals(link, address)
+            assertNull(validators)
+            file.writeBytes(bytes())
+            Download(false, Validators(address, "v1"))
+        })
+        assertFalse(repository.hasOnlineSources())
+        repository.configureSources(listOf(ScheduleSourceInput(link, settings.name1), ScheduleSourceInput()))
+        assertEquals(settings.name1, PersonalInputs(context).defaults().name1)
+        val before = repository.load(settings).sources.single()
+        assertEquals("source-1", before.id)
+        assertEquals(0L, before.cachedAt)
+        assertNull(before.fetchError)
+        repository.refresh(settings)
+
+        val reopened = LocalRepository(context, OfficialDownloader { _, _, _ -> throw IOException() })
+        assertEquals(listOf(link, ""), reopened.sourceLinks())
+        val downloaded = reopened.load(settings).sources.single()
+        assertNotNull(downloaded.confirmedAt)
+        assertTrue(downloaded.result.shifts.isNotEmpty())
+        assertTrue(downloaded.result.shifts.all { it.workedMinutes == null })
+        reopened.refresh(settings)
+        val offline = reopened.load(settings).sources.single()
+        assertEquals("network", offline.fetchError)
+        assertEquals(downloaded.result.shifts, offline.result.shifts)
+    }
+
+    @Test fun changingOneLinkDoesNotShowItsPreviousWorkbookOrDisplaceTheOtherSource() = runBlocking {
+        val original = (1..2).map { ScheduleSourceInput("$url&source=$it", "Pessoa Exemplo") }
+        val repository = LocalRepository(context, OfficialDownloader { address, file, _ ->
+            file.writeBytes(bytes(if (address.endsWith("1")) 1 else 2))
+            Download(false, Validators(address))
+        })
+        repository.configureSources(original)
+        repository.refresh(settings)
+        val previous = repository.load(settings)
+        val invalid = original.toMutableList().apply { this[0] = this[0].copy(url = "https://example.sharepoint.com.invalid/file") }
+        assertFalse(validScheduleSources(invalid))
+        assertEquals(original.map { it.url }, repository.sourceLinks())
+        val changed = listOf(original[0].copy(url = "$url&source=replacement"), original[1])
+        repository.configureSources(changed)
+        val snapshot = repository.load(settings)
+        assertTrue(snapshot.sources[0].result.shifts.isEmpty())
+        assertNull(snapshot.sources[0].confirmedAt)
+        assertEquals(previous.sources[1], snapshot.sources[1])
+    }
+
     private class Response(url: URL, val status: Int = 200, val body: ByteArray = byteArrayOf(),
         val headers: Map<String, String> = emptyMap(), val read: (() -> InputStream)? = null) : HttpsURLConnection(url) {
         @Volatile var disconnected = false

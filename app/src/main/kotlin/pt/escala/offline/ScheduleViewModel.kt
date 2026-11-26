@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
@@ -12,11 +13,13 @@ import java.time.LocalDate
 import escala.Shift
 
 data class ScreenState(val loading: Boolean = true, val settings: Settings = Settings(), val snapshot: Snapshot? = null, val error: String? = null, val lastReadAt: Long? = null, val refreshing: Boolean = false,
-    val syncFeedback: String? = null, val syncFinishedAt: Long = 0L, val saveFailures: Int = 0, val hasOnlineSources: Boolean = false)
+    val syncFeedback: String? = null, val syncFinishedAt: Long = 0L, val saveFailures: Int = 0, val hasOnlineSources: Boolean = false,
+    val needsSources: Boolean = false, val sourceLinks: List<String> = emptyList(), val savingSources: Boolean = false, val sourcesSaved: Int = 0)
 class ScheduleViewModel @JvmOverloads constructor(app: Application,
     private val repository: LocalRepository = LocalRepository(app),
     private val prefs: Preferences = Preferences(app)) : AndroidViewModel(app) {
     private val retry = MutableStateFlow(0)
+    private val sourceRevision = MutableStateFlow(0)
     private val _state = MutableStateFlow(ScreenState())
     val state = _state.asStateFlow()
     val appearance = prefs.appearance.stateIn(viewModelScope, SharingStarted.Eagerly, AppAppearance.LIGHT)
@@ -25,8 +28,10 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
     private var opened = false
     init {
         viewModelScope.launch {
-            var loadedRevision: Int? = null
-            combine(prefs.flow, retry, ::Pair).collectLatest { (settings, revision) ->
+            var loadedRevision: Pair<Int, Int>? = null
+            combine(prefs.withSources(sourceRevision), retry, ::Pair).collectLatest { (profile, reload) ->
+                val (settings, configuration) = profile
+                val revision = configuration to reload
                 // Never retain a different person's results while re-filtering.
                 val previous = _state.value
                 val samePlaces = (1..2).all { settings.enabled("source-$it") == previous.settings.enabled("source-$it") }
@@ -35,7 +40,7 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
                 if (!samePlaces) syncJob?.cancel()
 
                 // The repository loads every month. Display and personal-record changes only reproject that snapshot.
-                val canRetain = sameSources && previous.snapshot != null
+                val canRetain = sameSources && previous.snapshot != null && loadedRevision?.first == configuration
                 if (canRetain) {
                     _state.value = previous.copy(settings = settings)
                     if (loadedRevision == revision && previous.error == null) return@collectLatest
@@ -44,27 +49,36 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
                 }
                 try {
                     val snapshot = repository.load(settings)
-                    val hasOnlineSources = repository.hasOnlineSources()
+                    val links = repository.sourceLinks()
+                    val hasOnlineSources = links.any { it.isNotBlank() }
                     val unreadable = snapshot.sources.isNotEmpty() && snapshot.sources.all { s -> s.result.warnings.any { it.code == "UNREADABLE_XLSX" } }
+                    val missingCopy = !settings.synthetic && snapshot.sources.isNotEmpty() && snapshot.sources.all { it.cachedAt == 0L }
                     _state.update {
                         it.copy(
                             loading = false,
                             hasOnlineSources = hasOnlineSources,
+                            needsSources = false,
+                            sourceLinks = links,
                             snapshot = if (unreadable && canRetain) previous.snapshot else snapshot,
-                            error = if (unreadable) "Não conseguimos ler a sua escala. Os dados guardados não foram alterados." else null,
-                            lastReadAt = if (unreadable) previous.lastReadAt.takeIf { canRetain } else System.currentTimeMillis(),
+                            error = when {
+                                unreadable -> "Não conseguimos ler a sua escala. Os dados guardados não foram alterados."
+                                missingCopy && snapshot.sources.any { source -> source.fetchError != null } ->
+                                    "Ainda não há uma cópia da escala. Verifique a ligação e os links em Escalas consultadas."
+                                else -> null
+                            },
+                            lastReadAt = if (unreadable || missingCopy) previous.lastReadAt.takeIf { canRetain } else System.currentTimeMillis(),
                         )
                     }
                     loadedRevision = revision
                 } catch (_: OfficialDataMissingException) {
-                    _state.update { it.copy(loading = false, error = "Os seus dados ainda não foram preparados nesta instalação. Use a versão pessoal fornecida para consultar a sua escala.") }
+                    _state.update { it.copy(loading = false, needsSources = true, hasOnlineSources = false, sourceLinks = emptyList()) }
                 } catch (_: DemoReadException) {
-                    _state.update { it.copy(loading = false, error = "Falha de leitura simulada. Os ficheiros oficiais estão intactos.") }
+                    _state.update { it.copy(loading = false, needsSources = false, error = "Falha de leitura simulada. Os ficheiros oficiais estão intactos.") }
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) {
                     _state.update { it.copy(loading = false, error = "Não conseguimos abrir a sua escala. Os dados guardados não foram alterados.") }
                 }
-                if (!opened) { opened = true; refresh() }
+                if (!opened && !settings.synthetic && settings.scenario != DemoScenario.READ_ERROR && _state.value.hasOnlineSources) { opened = true; refresh() }
             }
         }.invokeOnCompletion { error -> if (error != null && error !is CancellationException) _state.value = ScreenState(false, error = "Não conseguimos abrir as suas definições.") }
     }
@@ -74,13 +88,30 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
     fun place(id: Int, value: PlacePreference) = viewModelScope.launch { save { prefs.place(id,value) } }
     fun price(id: Int?, cents: Long, from: LocalDate?, inherit: Boolean) = viewModelScope.launch { save { prefs.price(id,cents,from,inherit) } }
     fun editShift(shift: Shift, edit: ShiftEdit) = viewModelScope.launch { val settings=_state.value.settings; save { prefs.shiftEdit(shift,settings,edit) } }
+
+    internal fun configureSources(sources: List<ScheduleSourceInput>) {
+        if (_state.value.savingSources || !validScheduleSources(sources)) return
+        _state.update { it.copy(savingSources = true) }
+        viewModelScope.launch {
+            try {
+                syncJob?.cancelAndJoin()
+                repository.configureSources(sources)
+                opened = false
+                _state.update { it.copy(loading = true, needsSources = false, snapshot = null, lastReadAt = null, syncFeedback = null, syncFinishedAt = 0L, sourcesSaved = it.sourcesSaved + 1) }
+                sourceRevision.update { it + 1 }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { _state.update { it.copy(saveFailures = it.saveFailures + 1) } }
+            finally { _state.update { it.copy(savingSources = false) } }
+        }
+    }
+
     fun refresh() {
         if (syncing) return
         val settings = _state.value.settings
         if (settings.synthetic || settings.scenario == DemoScenario.READ_ERROR) {
             _state.value=_state.value.copy(syncFeedback="Dados de teste relidos",syncFinishedAt=System.currentTimeMillis()); retry.value++; return
         }
-        if ((1..2).none { settings.enabled("source-$it") }) return
+        if (!_state.value.hasOnlineSources || (1..2).none { settings.enabled("source-$it") }) return
         syncing = true
         syncJob = viewModelScope.launch {
             val started=System.currentTimeMillis()

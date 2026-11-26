@@ -130,7 +130,12 @@ class UiTest {
         ui.onNodeWithTag("month-earnings").assertDoesNotExist()
         ui.onNodeWithText("Voltar à minha escala").performClick()
         ui.waitUntil(15000) { !vm.state.value.loading && vm.state.value.settings.scenario == DemoScenario.STANDARD }
-        Assert.assertNotNull(vm.state.value.error)
+        ui.onNodeWithTag("home-configure-sources").performClick()
+        ui.onNodeWithTag("source-setup").assertIsDisplayed()
+        ui.onNodeWithTag("source-link-1").performTextInput("http://example.sharepoint.com/file")
+        ui.onNodeWithText("Use um link HTTPS do SharePoint ou OneDrive.").assertExists()
+        ui.onNodeWithTag("source-setup").performScrollToNode(hasTestTag("save-sources"))
+        ui.onNodeWithTag("save-sources").assertIsNotEnabled()
     }
     @Test @Config(qualifiers = "w393dp-h852dp-night-xhdpi") fun darkThemeAndLargeTextKeepPlacesAccessible() {
         settings()

@@ -52,7 +52,7 @@ class OfflineTest {
             context.assets.open("demo-$i.xlsx").use { input -> target.outputStream().use { input.copyTo(it) } }
             Download(false, Validators(address))
         })
-        val settings = Preferences(context).flow.first()
+        val settings = PersonalInputs(context).defaults()
         assertTrue(repo.hasOnlineSources())
         assertEquals("Pessoa Exemplo", settings.name1)
         assertEquals(YearMonth.of(2032, 5), settings.month)
