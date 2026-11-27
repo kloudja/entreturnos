@@ -7,7 +7,7 @@ EntreTurnos helps Portuguese healthcare professionals turn a rota into a persona
 | Start a task with any coding agent | [Shared instructions](AGENTS.md) |
 | Establish what the owner requested | [Preserved source roadmap, §§1–27](future_roadmap.md) |
 | Check an approval, dependency, open question or milestone | [Active roadmap, decision register and source map](docs/roadmap.md) |
-| Take or resume a task | [Loures verification](docs/tasks/IMP-01.md) · [multiplatform proof](docs/tasks/KMP-01.md) · [handoff template](docs/tasks/TEMPLATE.md) |
+| Take or resume a task | [Loures verification](docs/tasks/IMP-01.md) · [multiplatform proof](docs/tasks/KMP-01.md) · [branding and icons](docs/tasks/BRAND-01.md) · [handoff template](docs/tasks/TEMPLATE.md) |
 | Trace current behaviour or prepare migration | [Architecture audit, contracts and compatibility matrix](docs/architecture.md) |
 | Design or evaluate remote interpretation | [AI contract, evaluation, privacy and spending](docs/ai-import.md) |
 | Set up Windows, run tests or prepare iOS/store validation | [Engineering and launch gates](docs/validation.md) · [Android verifier](scripts/verify-android.ps1) |
