@@ -12,3 +12,14 @@ __pycache__/
 .idea/
 *.iml
 *.log
+
+# Shared engineering records are versioned even in older workstation checkouts.
+!/AGENTS.md
+!/README.md
+!/docs/
+# These local Android archives may reference private workstation evidence.
+/docs/DATA_CONTRACT.md
+/docs/DECISIONS.md
+/docs/DISCOVERY.md
+/docs/QUALITY.md
+/docs/STATUS.md
