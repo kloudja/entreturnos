@@ -1,0 +1,115 @@
+name: KMP-01 iOS Simulator Proof
+
+on:
+  push:
+    branches: [task/kmp-01-proof]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios-proof:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      IOS_PROJECT: iosApp/EntreTurnosProof.xcodeproj
+      IOS_SCHEME: EntreTurnosProof
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK for multiplatform Gradle configuration
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platforms;android-36 build-tools;35.0.0'
+          log-accepted-android-sdk-licenses: 'false'
+
+      - name: Record macOS, Xcode, SDK and Simulator toolchain
+        run: |
+          mkdir -p ios-proof-artifacts
+          {
+            echo "=== Runner architecture ==="
+            uname -m
+            sw_vers
+            echo "=== Xcode ==="
+            xcodebuild -version
+            echo "=== iPhoneSimulator SDK ==="
+            xcrun --sdk iphonesimulator --show-sdk-version
+            echo "=== Available Simulators ==="
+            xcrun simctl list devices available
+            echo "=== Java & Gradle ==="
+            java -version 2>&1
+            ./gradlew --version
+            echo "=== Xcode project schemes ==="
+            xcodebuild -list -project "$IOS_PROJECT"
+            echo "=== Xcode destinations ==="
+            xcodebuild -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" -showdestinations
+          } | tee ios-proof-artifacts/toolchain.txt
+
+      - name: Run shared Kotlin/Native tests on iosSimulatorArm64
+        run: ./gradlew --no-daemon :kmp-proof:iosSimulatorArm64Test
+
+      - name: Select and boot iPhone Simulator
+        id: sim
+        run: |
+          SIMULATOR_UDID=$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for dev in devices:
+                  if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                      candidates.append((runtime, dev["name"], dev["udid"]))
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          candidates.sort(reverse=True)
+          runtime, name, udid = candidates[0]
+          print(f"Selected simulator: {name} ({runtime}) -> {udid}", file=sys.stderr)
+          print(udid)
+          PY
+          )
+          echo "udid=$SIMULATOR_UDID" >> "$GITHUB_OUTPUT"
+          xcrun simctl bootstatus "$SIMULATOR_UDID" -b
+
+      - name: Run XCUITest on booted iOS Simulator
+        id: xcuitest
+        run: |
+          RESULT_BUNDLE="$PWD/ios-proof-artifacts/ios-proof-$(date +%s).xcresult"
+          echo "result_bundle=$RESULT_BUNDLE" >> "$GITHUB_OUTPUT"
+          xcodebuild -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$RESULT_BUNDLE" \
+            test
+
+      - name: Capture synthetic simulator screenshot and export XCUITest attachments
+        if: always()
+        run: |
+          mkdir -p ios-proof-artifacts/screenshots
+          if [ -n "${{ steps.sim.outputs.udid }}" ]; then
+            xcrun simctl io "${{ steps.sim.outputs.udid }}" screenshot ios-proof-artifacts/screenshots/sim-final.png || true
+          fi
+          if [ -n "${{ steps.xcuitest.outputs.result_bundle }}" ] && [ -d "${{ steps.xcuitest.outputs.result_bundle }}" ]; then
+            xcrun xcresulttool export attachments \
+              --path "${{ steps.xcuitest.outputs.result_bundle }}" \
+              --output-path ios-proof-artifacts/screenshots/xcresult-attachments || true
+          fi
+          ls -laR ios-proof-artifacts
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: kmp-01-ios-proof-evidence
+          path: ios-proof-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
