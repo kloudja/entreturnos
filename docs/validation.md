@@ -7,7 +7,7 @@ Independent investigation C, 2026-11-27, Android base `879ade19`. This runbook d
 Start at the repository root. Install JDK 17, Python 3, Android SDK Platform 36, Build Tools 35.0.0 and Platform Tools. Set `JAVA_HOME` to the JDK and `ANDROID_HOME` to the SDK, or set `sdk.dir` in an untracked `local.properties`. The checked-in wrapper pins Gradle 8.13. First resolution needs access to the Gradle and dependency repositories. Private schedules and signing keys are unnecessary for the generic variant. [Gradle wrapper](../gradle/wrapper/gradle-wrapper.properties) · [Android configuration](../app/build.gradle.kts)
 
 ```powershell
-java -version
+& (Join-Path $env:JAVA_HOME 'bin/java.exe') -version
 .\gradlew.bat --version
 python -B -m unittest discover -s tests -v
 .\gradlew.bat --no-daemon :parser:check :app:testDebugUnitTest :app:lintRelease :app:assembleRelease
@@ -39,7 +39,7 @@ The [Gradle project](../settings.gradle.kts) contains only `:app` and `:parser`.
 
 For the isolated proof, pin an available macOS image and compatible Xcode/Kotlin/Compose versions. The documented GitHub `macos-26` runner is arm64, suitable for `iosSimulatorArm64`. Record `uname -m`, Xcode, SDK and simulator runtime for each job since runner images change. GitHub Actions is the primary proposed CI. An interactive Mac is useful for breakpoints, picker/permissions issues and signing. Xcode Cloud is an alternative only if membership and an Xcode-configured workflow are available. [Runner catalogue](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) · [Xcode Cloud](https://developer.apple.com/xcode-cloud/get-started/)
 
-On the future Mac, use the following procedure **after** the proof adds a shared scheme with an XCTest target. Set `IOS_PROJECT` to its actual repository-relative `.xcodeproj`, `IOS_SCHEME` to the shared app scheme and `SIMULATOR_UDID` to an available iPhone UDID from the command below. If the project uses a workspace, substitute `-workspace` and its path. Record the resolved commands in that task.
+On the future Mac, use the following procedure after the proof adds a shared scheme with an XCUITest that launches the app, selects the synthetic file, checks the reviewed output and relaunches to verify persistence. An ordinary unit test alone does not exercise the UI. If using a manual simulator run for the proof, record the same interactions, output and device separately. Set `IOS_PROJECT` to the actual repository-relative `.xcodeproj`, `IOS_SCHEME` to the shared scheme and `SIMULATOR_UDID` to an available iPhone UDID. For a workspace substitute `-workspace` and its path. Record the resolved commands in the task.
 
 ```sh
 uname -m
@@ -51,6 +51,7 @@ xcodebuild -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" -showdestinations
 xcrun simctl bootstatus "$SIMULATOR_UDID" -b
 xcodebuild -project "$IOS_PROJECT" -scheme "$IOS_SCHEME" \
   -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+  -parallel-testing-enabled NO \
   -resultBundlePath "$PWD/ios-proof-$(date +%s).xcresult" test
 ```
 

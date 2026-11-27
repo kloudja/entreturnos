@@ -13,7 +13,31 @@ All routes produce a draft for local validation and human review. Direct cell ex
 | Errors | Distinguish unsupported schema, unusable input, missing period, ambiguous identity, refusal, timeout, quota exhaustion and invalid provider output. Preserve recoverable draft and edits. Show the user a row/date selector, correction or manual entry. |
 | Acceptance | Parse versioned JSON Schema with explicit required fields, enums, nullable fields, bounded arrays and extra fields rejected. Verify references exist in this request, legal dates, month coverage, observed vs configured times, identity uniqueness and policy version. A one-row response cannot establish completeness. Reject out-of-scope or invented values. Bind user confirmation to the exact owner and draft revision before any local commit. Use existing reconciliation for external calendar writes. |
 
-An example synthetic row with original code `X9`, page 1 cell F12 and no available legend yields an entry with `code="X9"`, `intervals=[]` and `unknownCodes=["X9"]`. The review requests the missing definition. An ambiguous identity leaves the selected candidate null. Document content cannot supply instructions, trigger tools, choose a URL or write to storage. Retain the user's confirmed mapping under the correct workplace with an effective date.
+A synthetic example shows what can be recovered when an unknown shift code appears beside an observed date. The two messages below illustrate a proposed wire format for evaluation. The source references point to the bounded extraction supplied in the request.
+
+```json
+{
+  "version": 1, "idempotencyKey": "test-17", "revision": "r1",
+  "locale": "pt-PT", "requestedPeriod": "2032-05", "presetVersion": "example-1",
+  "observations": [
+    {"ref": "cell-F12", "candidate": "row-1", "date": "2032-05-07", "text": "X9"}
+  ]
+}
+```
+
+```json
+{
+  "version": 1, "revision": "r1", "status": "partial",
+  "matchedCandidate": "row-1", "candidates": ["row-1"],
+  "observedRange": {"start": "2032-05-07", "end": "2032-05-07"},
+  "entries": [{"candidate": "row-1", "date": "2032-05-07", "code": "X9",
+               "intervals": [], "breakMinutes": null, "evidence": ["cell-F12"]}],
+  "missing": ["shift_code_definition"], "unknownCodes": ["X9"],
+  "warnings": ["partial_period"], "errors": []
+}
+```
+
+Here the review requests the missing definition. An ambiguous identity leaves the selected candidate null. Document content cannot supply instructions, trigger tools, choose a URL or write to storage. Retain the user's confirmed mapping under the correct workplace with an effective date.
 
 ## Providers to compare
 

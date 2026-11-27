@@ -53,7 +53,7 @@ def main():
             continue
         fence = None
         for number, line in enumerate(file.read_text(encoding="utf-8-sig").splitlines(), 1):
-            marker = re.match(r"^\s*(" + chr(96) + r"{3,}|~{3,})", line)
+            marker = re.match(r"^\s*(`{3,}|~{3,})", line)
             if marker:
                 if fence is None:
                     fence = marker[1]

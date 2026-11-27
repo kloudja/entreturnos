@@ -39,6 +39,8 @@ The specification repository includes a reference validator. The maintained skil
 
 ## Verify discovery on a new installation
 
+Run `python -B scripts/check-foundation.py` with Python 3.9+ after staging changes to project instructions, skills or documentation. This checks local file links against the Git index, names/descriptions and the shared context setting. It can also run from a fresh clone. It does not start either client. Use the following runtime checks to confirm what each client actually discovers.
+
 Start in a clean worktree of the intended revision. Inspect the project settings and instructions before trusting a checkout. Use only existing authorized access. Record the exact tool version, worktree revision, context marker and discovered skill names.
 
 - **Codex.** Run `codex --version`. For the audited CLI, `codex debug prompt-input` renders the assembled input locally. Check in memory that it contains a distinctive sentence from the current root instructions and **both skills from this repository** in the available-skills list. Avoid saving or publishing that output because it can contain unrelated personal configuration. In an interactive session the skills selector also allows inspection.
