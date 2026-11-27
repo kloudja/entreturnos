@@ -13,17 +13,20 @@ All routes produce a draft for local validation and human review. Direct cell ex
 | Errors | Distinguish unsupported schema, unusable input, missing period, ambiguous identity, refusal, timeout, quota exhaustion and invalid provider output. Preserve recoverable draft and edits. Show the user a row/date selector, correction or manual entry. |
 | Acceptance | Parse versioned JSON Schema with explicit required fields, enums, nullable fields, bounded arrays and extra fields rejected. Verify references exist in this request, legal dates, month coverage, observed vs configured times, identity uniqueness and policy version. A one-row response cannot establish completeness. Reject out-of-scope or invented values. Bind user confirmation to the exact owner and draft revision before any local commit. Use existing reconciliation for external calendar writes. |
 
-A synthetic example shows what can be recovered when an unknown shift code appears beside an observed date. The two messages below illustrate a proposed wire format for evaluation. The source references point to the bounded extraction supplied in the request.
+A synthetic example shows what can be recovered when an unknown shift code appears beside an observed date. The two messages below illustrate a proposed wire format for evaluation. Distinguish two request shapes in the v1 contract: **tabular cell observations** (from local spreadsheet/CSV cell extraction, where coordinates and optional parsed dates already exist) and **bounded visual crops** (from unfamiliar photos or PDF pages, where the request supplies cropped image regions plus `ref` IDs without pre-parsed dates). The source references in the response must point back to the bounded observations or crop regions supplied in the request.
 
 ```json
 {
   "version": 1, "idempotencyKey": "test-17", "revision": "r1",
   "locale": "pt-PT", "requestedPeriod": "2032-05", "presetVersion": "example-1",
+  "inputKind": "tabular_cells",
   "observations": [
     {"ref": "cell-F12", "candidate": "row-1", "date": "2032-05-07", "text": "X9"}
   ]
 }
 ```
+
+For `inputKind: "image_crops"`, replace cell dates with opaque region descriptors (`{"ref": "page-1-crop-2", "mimeType": "image/webp", "width": 1200, "height": 180}`), requiring the model to extract dates, codes and any explicit clock ranges solely from visible text while abstaining when illegible.
 
 ```json
 {
@@ -47,8 +50,10 @@ List prices checked 2026-11-27, USD per million input/output tokens at standard,
 | --- | --- | --- |
 | `gemini-3.1-flash-lite` | Text/image/PDF, schema-constrained generation. $0.25 / $1.50. [Model](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite) · [Rates](https://aistudio.google.com/docs/pricing#gemini-3.1-flash-lite) · [Schema](https://ai.google.dev/gemini-api/docs/structured-output) | Low-cost extraction candidate. Test cropped rows against whole synthetic pages. |
 | `claude-haiku-5-5` | Text/image and PDF processing, structured output on the Claude API. $0.10 / $0.50 up to 100k input tokens, $0.50 / $2.50 above. [Model and rates](https://platform.claude.com/docs/en/models/haiku-5-5/overview) · [PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support) · [Schema](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) | Low-cost alternative. Compare errors by row/column and refusals under the same contract. |
-| `gpt-6.1-terra` | Text/image input, PDF page images and extracted text through file inputs, structured outputs. Standard text $1 / $5. [Model](https://developers.openai.com/api/docs/models/gpt-6.1-terra) · [File inputs](https://developers.openai.com/api/docs/guides/file-inputs) | Compare supported schema and actual visual token use. Keep deterministic handling of known spreadsheets. |
-| `gpt-6.2-astra` | Higher-priced multimodal fallback candidate, standard text $8 / $40. [Model and rates](https://developers.openai.com/api/docs/models/gpt-6.2-astra) | Evaluate only hard synthetic cases with a separate reservation. Enable fallback only if measured reduction in corrections warrants the cost. |
+| `gemini-3-flash` | Native multimodal text/image/PDF with structured output. Preview list rate $0.50 / $3.00 (standard newer Flash tiers ~$0.75–$1.50 / $3.75–$7.50). | Primary mid-tier multimodal fallback candidate within the EUR 20/month budget (4×–13× cheaper than flagship tiers). |
+| `gpt-6.1-terra` | Text/image input, PDF page images and extracted text through file inputs, structured outputs. Standard text $1 / $5. [Model](https://developers.openai.com/api/docs/models/gpt-6.1-terra) · [File inputs](https://developers.openai.com/api/docs/guides/file-inputs) | Mid-tier OpenAI candidate; compare supported schema and actual visual token use against `gemini-3-flash`. Keep deterministic handling of known spreadsheets. |
+| `claude-sonnet-5` | Native multimodal PDF/image support and structured outputs. Standard $2 / $10. | Stronger mid-tier fallback candidate for dense hospital tables before escalating to flagship pricing. |
+| `gpt-6.2-astra` | Flagship reasoning/multimodal tier, standard text $8 / $40. [Model and rates](https://developers.openai.com/api/docs/models/gpt-6.2-astra) | Offline accuracy ceiling benchmark only unless measured gain justifies its cost; $40/M output makes routine runtime fallback incompatible with a EUR 20/month ceiling. |
 
 ## Evaluation protocol
 
