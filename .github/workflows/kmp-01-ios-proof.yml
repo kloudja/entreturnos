@@ -2,7 +2,11 @@ name: KMP-01 iOS Simulator Proof
 
 on:
   push:
-    branches: [task/kmp-01-proof]
+    branches: [main]
+    paths:
+      - 'kmp-proof/**'
+      - 'iosApp/**'
+      - '.github/workflows/kmp-01-ios-proof.yml'
   workflow_dispatch:
 
 permissions:
