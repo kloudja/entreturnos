@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
 package pt.entreturnos.kmpproof
 
 import kotlinx.datetime.DateTimeUnit
