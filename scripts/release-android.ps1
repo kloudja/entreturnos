@@ -19,7 +19,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$repo = 'kloudja/o-meu-mes'
+$repo = 'kloudja/entreturnos'
 $root = Split-Path $PSScriptRoot -Parent
 $expectedCertificate = '36d789a4960225714fd93aa5ae625281932998b3a3cf5c7e864ed142f3be7763'
 
@@ -47,7 +47,7 @@ function Push-AndroidRelease([string]$Commit, [string]$Tag, [string]$TagCommit =
     } elseif ($existingTagCommit -ne $TagCommit) {
         throw "$Tag already points to another commit."
     }
-    Invoke-Checked git push --atomic origin "${Commit}:refs/heads/android" "${tagRef}:$tagRef"
+    Invoke-Checked git push --atomic origin "${Commit}:refs/heads/main" "${tagRef}:$tagRef"
 }
 
 function Get-PublishedAndroidTag {
@@ -126,14 +126,14 @@ try {
         throw 'Unexpected origin.'
     }
     if (-not $PublishPending) {
-        if ((Invoke-Checked git branch --show-current) -ne 'android') { throw 'Check out the android branch first.' }
+        if ((Invoke-Checked git branch --show-current) -ne 'main') { throw 'Check out the main branch first.' }
         if (Invoke-Checked git status --porcelain) { throw 'Commit Android changes before releasing.' }
     }
 
     if ($PushOnly) {
         $commit = Invoke-Checked git rev-parse HEAD
         if ($ExpectedCommit -and $commit -ne $ExpectedCommit) { throw 'HEAD changed before the push.' }
-        $upstream = Invoke-Checked git rev-parse refs/remotes/origin/android
+        $upstream = Invoke-Checked git rev-parse refs/remotes/origin/main
         if ($commit -eq $upstream) { return }
         Invoke-Checked git merge-base --is-ancestor $upstream $commit
         $trailers = Invoke-Checked git log -1 '--format=%(trailers:key=Android-Release,valueonly)' $commit

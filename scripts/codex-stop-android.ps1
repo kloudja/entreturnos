@@ -10,11 +10,11 @@ if ($cwd -ne $workspace -and $cwd -ne $root -and
 Push-Location $root
 try {
     $env:GIT_TERMINAL_PROMPT = '0'
-    if ((git branch --show-current) -ne 'android') { return }
+    if ((git branch --show-current) -ne 'main') { return }
     $commit = git rev-parse HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the Android commit.' }
-    $upstream = git rev-parse refs/remotes/origin/android
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read origin/android.' }
+    $upstream = git rev-parse refs/remotes/origin/main
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read origin/main.' }
     if ($commit -eq $upstream) { return }
     $trailers = git log -1 '--format=%(trailers:key=Android-Release,valueonly)' $commit
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the delivery commit.' }

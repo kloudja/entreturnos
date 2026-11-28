@@ -84,7 +84,7 @@ Keep downloads in staging and preserve the last good copy on failure. A readable
 
 - Confirm the actual Precise sources and formats, access permissions, and workplace-specific closure rules. Retain the verified two-location Android behaviour and collect a safe Loures fixture first.
 - Confirm employment cardinality, guest/legacy ownership transfer, backup protection and iOS calendar destination semantics before final schemas or account migration.
-- The owner resolved repository visibility on 2026-11-27. Use the existing public repository. Keep its unrelated web application on `master` outside mobile work. Private source material stays local. [Decision P-01](roadmap.md)
+- The owner resolved repository hosting on 2026-11-27/28: EntreTurnos uses its own dedicated public repository (`kloudja/entreturnos`, default branch `main`), cleanly separated from `kloudja/o-meu-mes`. Private source material stays local. [Decision P-01](roadmap.md)
 - Scope contracts, SNS 24 and universal AI independently of the proposed first public release. Separate the legacy Obtainium channel from the mandatory coordinated launch policy before any public release action.
 
 [modules]: ../settings.gradle.kts
