@@ -55,7 +55,7 @@ jobs:
           } | tee ios-proof-artifacts/toolchain.txt
 
       - name: Run shared Kotlin/Native tests on iosSimulatorArm64
-        run: ./gradlew --no-daemon :kmp-proof:iosSimulatorArm64Test
+        run: ./gradlew :kmp-proof:iosSimulatorArm64Test
 
       - name: Select and boot iPhone Simulator
         id: sim
@@ -92,18 +92,25 @@ jobs:
             -resultBundlePath "$RESULT_BUNDLE" \
             test
 
-      - name: Capture synthetic simulator screenshot and export XCUITest attachments
+      - name: Capture synthetic simulator screenshot, crash diagnostics and export XCUITest attachments
         if: always()
         run: |
-          mkdir -p ios-proof-artifacts/screenshots
+          mkdir -p ios-proof-artifacts/screenshots ios-proof-artifacts/diagnostics
           if [ -n "${{ steps.sim.outputs.udid }}" ]; then
             xcrun simctl io "${{ steps.sim.outputs.udid }}" screenshot ios-proof-artifacts/screenshots/sim-final.png || true
+            xcrun simctl spawn "${{ steps.sim.outputs.udid }}" log show --last 5m --style compact \
+              --predicate 'process == "EntreTurnosProof" OR eventMessage CONTAINS "EntreTurnosProof"' \
+              > ios-proof-artifacts/diagnostics/simulator-app.log 2>&1 || true
           fi
+          find "$HOME/Library/Logs/DiagnosticReports" /Library/Logs/DiagnosticReports -maxdepth 2 \
+            \( -name '*EntreTurnos*' -o -name '*.ips' -o -name '*.crash' \) -mmin -20 \
+            -exec cp {} ios-proof-artifacts/diagnostics/ \; 2>/dev/null || true
           if [ -n "${{ steps.xcuitest.outputs.result_bundle }}" ] && [ -d "${{ steps.xcuitest.outputs.result_bundle }}" ]; then
             xcrun xcresulttool export attachments \
               --path "${{ steps.xcuitest.outputs.result_bundle }}" \
               --output-path ios-proof-artifacts/screenshots/xcresult-attachments || true
           fi
+          ./gradlew --stop || true
           ls -laR ios-proof-artifacts
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
