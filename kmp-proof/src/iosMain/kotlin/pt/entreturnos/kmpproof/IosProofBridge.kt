@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlin.experimental.ExperimentalNativeApi::class)
 
 package pt.entreturnos.kmpproof
 
@@ -8,6 +8,7 @@ import kotlinx.cinterop.usePinned
 import platform.Foundation.NSApplicationSupportDirectory
 import platform.Foundation.NSData
 import platform.Foundation.NSFileManager
+import platform.Foundation.NSLog
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
 import platform.Foundation.NSString
 import platform.Foundation.NSUTF8StringEncoding
@@ -16,6 +17,8 @@ import platform.Foundation.stringWithContentsOfFile
 import platform.Foundation.writeToFile
 import platform.UIKit.UIViewController
 import platform.posix.memcpy
+import kotlin.experimental.ExperimentalNativeApi
+import kotlin.native.setUnhandledExceptionHook
 
 class IosFileProofStore(
     fileName: String = "kmp_proof_confirmed_v1.dat",
@@ -68,6 +71,13 @@ class IosProofHostSession(
     private val onRequestLoadSynthetic: () -> Unit,
     resetStorageOnLaunch: Boolean = false,
 ) {
+    init {
+        setUnhandledExceptionHook { throwable ->
+            NSLog("EntreTurnosProof UNHANDLED KOTLIN EXCEPTION: %@", throwable.stackTraceToString())
+            throw throwable
+        }
+    }
+
     private val store = IosFileProofStore().also { if (resetStorageOnLaunch) it.clear() }
     val controller = ProofController(store = store, platformLabel = "iOS")
 
