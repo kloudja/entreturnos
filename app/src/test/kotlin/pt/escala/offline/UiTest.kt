@@ -1,5 +1,6 @@
 package pt.escala.offline
 
+import androidx.activity.compose.setContent
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -131,12 +132,46 @@ class UiTest {
         ui.onNodeWithText("Voltar à minha escala").performClick()
         ui.waitUntil(15000) { !vm.state.value.loading && vm.state.value.settings.scenario == DemoScenario.STANDARD }
         ui.onNodeWithTag("home-configure-sources").performClick()
-        ui.onNodeWithTag("source-setup").assertIsDisplayed()
-        ui.onNodeWithTag("source-link-1").performTextInput("http://example.sharepoint.com/file")
+        ui.onNodeWithTag("place-editor").assertIsDisplayed()
+        ui.onNodeWithTag("place-editor").performScrollToNode(hasTestTag("place-link"))
+        ui.onNodeWithTag("place-link").performTextInput("http://example.sharepoint.com/file")
         ui.onNodeWithText("Use um link HTTPS do SharePoint ou OneDrive.").assertExists()
-        ui.onNodeWithTag("source-setup").performScrollToNode(hasTestTag("save-sources"))
-        ui.onNodeWithTag("save-sources").assertIsNotEnabled()
+        ui.onNodeWithTag("place-editor").performScrollToNode(hasTestTag("save-place"))
+        ui.onNodeWithTag("save-place").assertIsNotEnabled()
     }
+
+    @Test fun workplaceEditorLetsTheUserCorrectTheNameAndConfirmThePause() {
+        val state = ScreenState(
+            loading = false,
+            settings = Settings(name1 = "Pessoa Síntese"),
+            sourceLinks = listOf("https://example.sharepoint.com/synthetic"),
+        )
+        var saved: WorkplaceDraft? = null
+        ui.runOnUiThread {
+            ui.activity.setContent {
+                EscalaTheme(darkTheme = true) {
+                    PlaceEditor(state, 1, {}, { saved = it }, {}, {}, {}, {}) {
+                        listOf("Pessoa Exemplo Síntese", "Modelo Fictício")
+                    }
+                }
+            }
+        }
+        val editor = ui.onNodeWithTag("place-editor")
+        editor.performScrollToNode(hasTestTag("name-suggestion-0"))
+        ui.onNodeWithTag("name-suggestion-0").performClick()
+        editor.performScrollToNode(hasTestTag("pick-name-from-list"))
+        ui.onNodeWithTag("pick-name-from-list").assertIsDisplayed()
+        editor.performScrollToNode(hasTestTag("break-30"))
+        ui.onNodeWithTag("break-30").performClick().assertIsSelected()
+        editor.performScrollToNode(hasTestTag("save-place"))
+        ui.onNodeWithTag("save-place").performClick()
+        ui.runOnIdle {
+            Assert.assertEquals("Pessoa Exemplo Síntese", saved?.exactName)
+            Assert.assertEquals(30, saved?.preference?.unpaidBreakMinutes)
+            Assert.assertEquals(state.sourceLinks.single(), saved?.link)
+        }
+    }
+
     @Test @Config(qualifiers = "w393dp-h852dp-night-xhdpi") fun darkThemeAndLargeTextKeepPlacesAccessible() {
         settings()
         ui.onNodeWithTag("open-appearance").performClick()

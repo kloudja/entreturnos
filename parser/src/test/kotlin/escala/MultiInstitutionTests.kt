@@ -205,6 +205,20 @@ internal fun runMultiInstitutionTests(dir: Path): Int {
     val parser = ScheduleParser()
     val pdfParser = SisqualPdfParser()
 
+    test("XLSB person labels and workplace pause fallback") {
+        val cells = linkedMapOf(
+            "A1" to "Maio 2032", "A2" to "Enfermeiros", "A3" to "Pessoa Fictícia",
+            "H3" to "M", "A4" to "M - 09:00 às 13:00",
+        )
+        (1..31).forEach { day -> cells["${colName(day + 1)}2"] = day.toString() }
+        val path = Files.createTempFile(dir, "synthetic-break-", ".xlsb")
+        Files.write(path, buildSyntheticXlsbBytes(listOf(SyntheticXlsbSheet("Maio 2032", cells = cells))))
+        check(listPersonLabels(path) == listOf("Pessoa Fictícia"))
+        val config = SourceConfig("workplace", "synthetic-person", "Pessoa Fictícia", defaultUnpaidBreakMinutes = 30)
+        check(parser.parse(path, config).shifts.single().workedMinutes == 210L)
+        check(parser.parse(path, config.copy(defaultUnpaidBreakMinutes = null)).shifts.single().workedMinutes == null)
+    }
+
     test("synthetic ULS Loures XLSB: multi-unit blocks, preset without legend, absences, scoped time notes & overlaps") {
         // Synthetic sheet 1 (visible, trailing space in tab name like real Loures)
         val sepCells = linkedMapOf<String, String>(
@@ -439,13 +453,25 @@ internal fun runMultiInstitutionTests(dir: Path): Int {
         page1 += PdfDrawText(160.0 + 17 * 14.0, 115.0, "LFAC") // 5 Jan 2033: unconfirmed -> UNKNOWN_OR_AMBIGUOUS_CODE!
 
         val hdiaPreset = PresetRegistry.find(PresetRegistry.IPO_LISBOA_HOSPITAL_DIA)!!
-        val res = pdfParser.parseBytes(buildSyntheticVectorPdf(listOf(page1)), hdiaPreset.toSourceConfig("ipo-hdia", "person-diana", "Diana Ficticia", employeeId = "90004"))
+        val pdf = buildSyntheticVectorPdf(listOf(page1))
+        val res = pdfParser.parseBytes(pdf, hdiaPreset.toSourceConfig("ipo-hdia", "person-diana", "Diana Ficticia", employeeId = "90004"))
         check(res.shifts.size == 3) { "Expected 3 shifts, got ${res.shifts.size}" }
         check(res.shifts[0].localDate == LocalDate.of(2032, 12, 20) && res.shifts[0].elapsedMinutes == 480L && res.shifts[0].unpaidBreakMinutes == 60 && res.shifts[0].workedMinutes == 420L)
         check(res.shifts[1].localDate == LocalDate.of(2032, 12, 21) && res.shifts[1].workedMinutes == 420L)
         check(res.shifts[2].localDate == LocalDate.of(2033, 1, 3) && res.shifts[2].workedMinutes == 450L) // year rollover!
         val unknowns = res.warnings.filter { it.code == "UNKNOWN_OR_AMBIGUOUS_CODE" }.map { it.localDate }
         check(unknowns == listOf(LocalDate.of(2033, 1, 4), LocalDate.of(2033, 1, 5)))
+
+        val pauseConfig = SourceConfig(
+            "workplace", "synthetic-person", "Diana Ficticia",
+            confirmedTimesByCode = mapOf("MT1" to ConfirmedTimes(LocalTime.of(8, 0), LocalTime.of(16, 0))),
+            defaultUnpaidBreakMinutes = 30,
+        )
+        val path = Files.createTempFile(dir, "synthetic-break-", ".pdf")
+        Files.write(path, pdf)
+        check(pdfParser.parse(path, pauseConfig).shifts.single().workedMinutes == 450L)
+        check(pdfParser.parse(path, pauseConfig.copy(unpaidBreakByCode = mapOf("MT1" to 0))).shifts.single().workedMinutes == 480L)
+        check(runCatching { pdfParser.parse(path, pauseConfig.copy(defaultUnpaidBreakMinutes = -1)) }.exceptionOrNull() is IllegalArgumentException)
     }
 
     test("Colégio Pedro Arrupe preset, unconfirmed M* abstention, workplace alias, accent hint & scanned PDF fail-closed") {

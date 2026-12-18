@@ -1,5 +1,7 @@
 package escala
 
+import java.io.DataInputStream
+import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.text.Normalizer
@@ -37,6 +39,7 @@ data class SourceConfig(
     val trackSubUnitBlocks: Boolean = false,
     /** When true, permits date headers spanning multiple months/years. */
     val allowMultiMonthHeader: Boolean = false,
+    val defaultUnpaidBreakMinutes: Int? = null,
 )
 data class ConfirmedTimes(val start: LocalTime, val end: LocalTime)
 enum class TimeBasis { SOURCE_LEGEND, USER_CONFIRMED, PRESET_DICTIONARY }
@@ -115,10 +118,37 @@ private fun isSubUnitHeaderLabel(text: String): Boolean {
         low.startsWith("pólo") || low.startsWith("polo") || low.startsWith("ala ")
 }
 
+private val labelWhitespace = Regex("[\\s\\p{Z}]+")
+private val labelNotePrefixes = listOf("observac", "legenda", "horario", "escala ")
+
+fun listPersonLabels(path: Path): List<String> = try {
+    val header = ByteArray(5)
+    DataInputStream(Files.newInputStream(path)).use { it.readFully(header) }
+    val isPdf = header.decodeToString() == "%PDF-"
+    if (isPdf) emptyList() else Xlsx.read(path).sheets.asSequence()
+        .filterNot { it.hidden }
+        .flatMap { it.cells.asSequence() }
+        .filter { column(it.ref) == 1 && !it.formula && !it.numeric }
+        .map { it.text.replace('\u00a0', ' ').replace(labelWhitespace, " ").trim() }
+        .filter { it.length <= 200 && ' ' in it && it.any(Char::isLetter) }
+        .filter { text ->
+            val folded = foldAccents(text)
+            !isCategoryHeaderLabel(text) && !isSubUnitHeaderLabel(text) &&
+                month(text) == null && textDate(text) == null &&
+                labelNotePrefixes.none(folded::startsWith) && !clockNoteRegex.containsMatchIn(text)
+        }
+        .distinctBy(::normalizeName)
+        .take(500)
+        .toList()
+} catch (_: Exception) {
+    emptyList()
+}
+
 class ScheduleParser {
     fun parse(path: Path, config: SourceConfig): ParseResult {
         require(config.sourceId.isNotBlank() && config.personKey.isNotBlank() && normalizeName(config.exactName).isNotEmpty())
         require('\u0000' !in config.sourceId && '\u0000' !in config.personKey)
+        require(config.defaultUnpaidBreakMinutes == null || config.defaultUnpaidBreakMinutes >= 0)
         val allowMultiChar = !config.dictionary.isEmpty || !config.requireInSheetLegend
         require(config.unpaidBreakByCode.all {
             (if (allowMultiChar) validConfigCodeRegex.matches(it.key) else Regex("[A-Z]").matches(it.key)) && it.value >= 0
@@ -337,11 +367,12 @@ class ScheduleParser {
                         when {
                             sheetLegend != null -> {
                                 resolvedTimes = confirmed ?: ConfirmedTimes(sheetLegend.start, sheetLegend.end)
-                                if (confirmed != null && (sheetLegend.start != confirmed.start || sheetLegend.end != confirmed.end)) {
+                                val matchesLegend = confirmed != null && sheetLegend.start == confirmed.start && sheetLegend.end == confirmed.end
+                                if (confirmed != null && !matchesLegend) {
                                     pw(cell.ref, "CONFIRMED_TIME_OVERRIDE", dateHeader.first)
                                 }
                                 legendRef = sheetLegend.ref
-                                basis = if (confirmed == null) TimeBasis.SOURCE_LEGEND else TimeBasis.USER_CONFIRMED
+                                basis = if (confirmed == null || matchesLegend) TimeBasis.SOURCE_LEGEND else TimeBasis.USER_CONFIRMED
                             }
                             !config.requireInSheetLegend && confirmed != null -> {
                                 resolvedTimes = confirmed
@@ -364,7 +395,7 @@ class ScheduleParser {
                             pw(cell.ref, "AMBIGUOUS_LOCAL_TIME", dateHeader.first); invalid = true; continue
                         }
                         val duration = Duration.between(start.atZone(lisbonZone).toInstant(), end.atZone(lisbonZone).toInstant()).toMinutes()
-                        val pause = normalizedBreaks[foldedCode] ?: dictDef?.unpaidBreakMinutes
+                        val pause = normalizedBreaks[foldedCode] ?: dictDef?.unpaidBreakMinutes ?: config.defaultUnpaidBreakMinutes
                         if (pause != null && pause >= duration) { pw(cell.ref, "INVALID_BREAK", dateHeader.first); invalid = true; continue }
                         if (pause == null) pw(cell.ref, "BREAK_UNCONFIRMED", dateHeader.first)
                         val idParts = buildList {

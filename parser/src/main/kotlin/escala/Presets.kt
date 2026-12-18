@@ -114,6 +114,8 @@ data class SchedulePreset(
     val trackSubUnitBlocks: Boolean = false,
     val allowMultiMonthHeader: Boolean = false,
     val version: Int = 1,
+    val defaultUnpaidBreakByCode: Map<String, Int> = emptyMap(),
+    val defaultConfirmedTimesByCode: Map<String, ConfirmedTimes> = emptyMap(),
 ) {
     fun toSourceConfig(
         sourceId: String,
@@ -130,8 +132,8 @@ data class SchedulePreset(
         exactName = exactName,
         includeHidden = includeHidden,
         allowCombinedCodes = allowCombinedCodes,
-        unpaidBreakByCode = unpaidBreakByCode,
-        confirmedTimesByCode = confirmedTimesByCode,
+        unpaidBreakByCode = defaultUnpaidBreakByCode + unpaidBreakByCode,
+        confirmedTimesByCode = defaultConfirmedTimesByCode + confirmedTimesByCode,
         aliases = aliases,
         employeeId = employeeId,
         dictionary = dictionary,
@@ -234,6 +236,11 @@ object PresetRegistry {
             calendarPolicy = OperatingCalendarPolicy.WEEKDAYS_EXCLUDING_PT_HOLIDAYS,
             requireInSheetLegend = true,
             allowCombinedCodes = true,
+            defaultUnpaidBreakByCode = mapOf("M" to 0, "T" to 0),
+            defaultConfirmedTimesByCode = mapOf(
+                "M" to ConfirmedTimes(LocalTime.of(9, 0), LocalTime.of(13, 0)),
+                "T" to ConfirmedTimes(LocalTime.of(14, 0), LocalTime.of(17, 0)),
+            ),
         ),
         SchedulePreset(
             id = PRECISE_FORTE_DA_CASA,
@@ -248,6 +255,11 @@ object PresetRegistry {
             calendarPolicy = OperatingCalendarPolicy.WEEKDAYS_EXCLUDING_PT_HOLIDAYS,
             requireInSheetLegend = true,
             allowCombinedCodes = true,
+            defaultUnpaidBreakByCode = mapOf("M" to 0, "T" to 0),
+            defaultConfirmedTimesByCode = mapOf(
+                "M" to ConfirmedTimes(LocalTime.of(9, 0), LocalTime.of(13, 0)),
+                "T" to ConfirmedTimes(LocalTime.of(14, 0), LocalTime.of(17, 0)),
+            ),
         ),
         SchedulePreset(
             id = PRECISE_ULS_LOURES,

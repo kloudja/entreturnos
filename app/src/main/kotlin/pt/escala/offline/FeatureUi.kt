@@ -9,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -80,7 +81,7 @@ internal fun notices(
     includeDates: Boolean = false,
 ): List<String> {
     val raw=state.snapshot?.shifts.orEmpty().filter { state.settings.enabled(it.sourceId) && YearMonth.from(it.localDate)==month && (source==null || source==it.sourceId) }
-    return personalNotices(state.snapshot, month, source)
+    return personalNotices(state.snapshot, month, source, state.settings::placeName)
         .filter { state.settings.enabled(it.sourceId) && !(it.message == OverlapNotice && it.date in shownConflictDates) }
         .map { notice ->
             if (includeDates && notice.date != null) "${notice.date.format(fullDate)} · ${notice.message}" else notice.message
@@ -338,42 +339,139 @@ internal fun notices(
         } } }
     }
 }
-@Composable internal fun PlaceEditor(settings:Settings,id:Int,cancel:()->Unit,save:(PlacePreference)->Unit,name:()->Unit,price:()->Unit,google:()->Unit) {
-    val key=if(settings.synthetic) "demo-$id" else "source-$id"; val current=settings.place(key); val context=LocalContext.current
+@Composable internal fun PlaceEditor(
+    state: ScreenState,
+    id: Int?,
+    cancel: () -> Unit,
+    save: (WorkplaceDraft) -> Unit,
+    demoName: () -> Unit,
+    price: () -> Unit,
+    google: () -> Unit,
+    remove: () -> Unit,
+    loadLabels: suspend (Int) -> List<String>,
+) {
+    val settings = state.settings
+    val synthetic = settings.synthetic
+    val key = id?.let { if (synthetic) "demo-$it" else "source-$it" }
+    val targetPreviewSlot = if (id == null) nextWorkplaceSlot(settings, state.sourceLinks) else null
+    val current = key?.let(settings::place)
+        ?: targetPreviewSlot?.let { settings.place("source-$it") }
+        ?: PlacePreference()
+    val context = LocalContext.current
     var display by rememberSaveable(id) { mutableStateOf(current.name) }; var address by rememberSaveable(id) { mutableStateOf(current.address) }
     var maps by rememberSaveable(id) { mutableStateOf(current.mapsUrl) }; var enabled by rememberSaveable(id) { mutableStateOf(current.enabled) }
     var palette by rememberSaveable(id) { mutableIntStateOf(current.palette) }
     var presetId by rememberSaveable(id) { mutableStateOf(current.presetId) }
     var policyName by rememberSaveable(id) { mutableStateOf(current.calendarPolicy.name) }
+    var link by rememberSaveable(id) { mutableStateOf(id?.let { state.sourceLinks.getOrNull(it - 1) }.orEmpty()) }
+    var exactName by rememberSaveable(id) { mutableStateOf(id?.let(settings::nameForSlot).orEmpty()) }
+    var pause by rememberSaveable(id) { mutableStateOf(current.unpaidBreakMinutes) }
+    var availableLabels by remember(id) { mutableStateOf(emptyList<String>()) }
+    var pickName by rememberSaveable(id) { mutableStateOf(false) }
+    var confirmRemoval by rememberSaveable(id) { mutableStateOf(false) }
     var presetMenuOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(id, synthetic) {
+        if (id != null && !synthetic) availableLabels = loadLabels(id)
+    }
+    val suggestions = remember(exactName, availableLabels) { suggestNames(exactName, availableLabels) }
+    val validLink = link.isBlank() || isSharePointLink(link.trim())
+    val validName = exactName.trim().length <= MAX_NAME_LENGTH && (synthetic || link.isBlank() || exactName.isNotBlank())
     val selectedPolicy = OperatingCalendarPolicy.valueOf(policyName)
-    val valid=display.length<=80 && address.length<=300 && maps.length<=2048 && validMapsUrl(maps)
+    val valid = display.length <= 80 && address.length <= 300 && maps.length <= 2048 &&
+        validMapsUrl(maps) && (synthetic || validLink) && validName
     LazyColumn(Modifier.widthIn(max=ScreenSpacing.maxWidth).fillMaxSize().imePadding().testTag("place-editor"),contentPadding=PaddingValues(ScreenSpacing.gutter),verticalArrangement=Arrangement.spacedBy(ScreenSpacing.content)) {
-        item { PageTitle("Definições do local",settings.placeName(key)) }
-        item { Row(Modifier.fillMaxWidth().toggleable(enabled,role=Role.Switch,onValueChange={enabled=it}).heightIn(min=ScreenSpacing.touchTarget).testTag("place-enabled"),verticalAlignment=Alignment.CenterVertically) { Switch(enabled,onCheckedChange=null); Text(if(enabled) "Local ativo" else "Local desativado",Modifier.padding(start=12.dp)) }; Text("Ao desativar, deixa de atualizar e de entrar nas consultas e totais. Os seus registos são conservados.",style=MaterialTheme.typography.bodySmall) }
-        item { OutlinedTextField(display,{display=it},label={Text("Nome de apresentação")},placeholder={Text(label(key))},singleLine=true,modifier=Modifier.fillMaxWidth().testTag("place-display")) }
-        item { SettingsRow(R.drawable.ic_person,"Nome na escala",settings.nameForSlot(id),"edit-name-$id",action=name) }
-        item { SettingsRow(R.drawable.ic_euro,"Preço por hora","${euros(java.math.BigDecimal.valueOf(settings.rateAt(key,settings.month.atEndOfMonth()),2))} · ver regra e histórico","place-price-$id",action=price) }
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(ScreenSpacing.compact)) {
-                Text("Instituição e modelo de escala", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-                Box {
-                    val presetLabel = PresetRegistry.find(presetId)?.displayName ?: "Personalizado / legenda na folha"
-                    OutlinedButton(onClick = { presetMenuOpen = true }, modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget).testTag("place-preset")) {
-                        Text("Modelo: $presetLabel")
-                    }
-                    DropdownMenu(presetMenuOpen, onDismissRequest = { presetMenuOpen = false }) {
-                        DropdownMenuItem(text = { Text("Personalizado / legenda na folha") }, onClick = { presetId = null; presetMenuOpen = false })
-                        PresetRegistry.all.forEach { preset ->
-                            DropdownMenuItem(text = { Text(preset.displayName) }, onClick = {
-                                presetId = preset.id
-                                policyName = preset.calendarPolicy.name
-                                if (display.isBlank()) display = preset.displayName
+            if (key == null) PageTitle("Adicionar local", "Configure a instituição, o link, o seu nome e a pausa.")
+            else PageTitle("Definições do local", settings.placeName(key))
+        }
+        if (!synthetic) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(ScreenSpacing.compact)) {
+                    Text("Escala", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+                    Box {
+                        val presetLabel = PresetRegistry.find(presetId)?.displayName ?: "Personalizado / legenda na folha"
+                        OutlinedButton(onClick = { presetMenuOpen = true }, modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget).testTag("place-preset")) {
+                            Text("Instituição / Modelo: $presetLabel")
+                        }
+                        DropdownMenu(presetMenuOpen, onDismissRequest = { presetMenuOpen = false }) {
+                            DropdownMenuItem(text = { Text("Personalizado / legenda na folha") }, onClick = {
+                                presetId = null
+                                policyName = OperatingCalendarPolicy.WEEKDAYS_EXCLUDING_PT_HOLIDAYS.name
                                 presetMenuOpen = false
                             })
+                            PresetRegistry.all.forEach { preset ->
+                                DropdownMenuItem(text = { Text(preset.displayName) }, onClick = {
+                                    presetId = preset.id
+                                    policyName = preset.calendarPolicy.name
+                                    if (display.isBlank()) display = preset.displayName
+                                    presetMenuOpen = false
+                                })
+                            }
                         }
                     }
                 }
+            }
+            item {
+                OutlinedTextField(
+                    link, { link = it }, label = { Text("Link da escala (SharePoint/OneDrive)") },
+                    singleLine = true, isError = !validLink, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    supportingText = {
+                        Text(if (!validLink) "Use um link HTTPS do SharePoint ou OneDrive."
+                        else "Deixe em branco para remover o link. Tem de abrir sem iniciar sessão.")
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("place-link"),
+                )
+            }
+            item {
+                OutlinedTextField(
+                    exactName, { exactName = it }, label = { Text("Nome exato na escala") },
+                    singleLine = true, isError = !validName,
+                    supportingText = {
+                        when {
+                            exactName.trim().length > MAX_NAME_LENGTH -> Text("Use até $MAX_NAME_LENGTH caracteres.")
+                            link.isNotBlank() && exactName.isBlank() -> Text("Indique o seu nome tal como aparece na escala.")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("place-exact-name"),
+                )
+                suggestions.forEachIndexed { index, suggestion ->
+                    SuggestionChip(
+                        onClick = { exactName = suggestion }, label = { Text(suggestion) },
+                        modifier = Modifier.heightIn(min = ScreenSpacing.touchTarget).testTag("name-suggestion-$index"),
+                    )
+                }
+                if (availableLabels.isNotEmpty()) OutlinedButton(
+                    onClick = { pickName = true },
+                    modifier = Modifier.heightIn(min = ScreenSpacing.touchTarget).testTag("pick-name-from-list"),
+                ) { Text("Escolher da lista") }
+            }
+            item {
+                Text("Pausa não paga", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                val options = listOf(null to "Automático (modelo/escala)", 0 to "Sem pausa", 30 to "30 min", 60 to "60 min")
+                val savedPause = current.unpaidBreakMinutes?.takeUnless { it in listOf(0, 30, 60) }
+                Column(Modifier.selectableGroup()) {
+                    (options + listOfNotNull(savedPause?.let { it to "$it min" })).forEach { (minutes, title) ->
+                        val selected = pause == minutes
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget)
+                                .selectable(selected, role = Role.RadioButton, onClick = { pause = minutes })
+                                .testTag("break-${minutes ?: "auto"}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected, onClick = null)
+                            Text(title, Modifier.padding(start = 12.dp))
+                        }
+                    }
+                }
+            }
+        }
+        item { Row(Modifier.fillMaxWidth().toggleable(enabled,role=Role.Switch,onValueChange={enabled=it}).heightIn(min=ScreenSpacing.touchTarget).testTag("place-enabled"),verticalAlignment=Alignment.CenterVertically) { Switch(enabled,onCheckedChange=null); Text(if(enabled) "Local ativo" else "Local desativado",Modifier.padding(start=12.dp)) }; Text("Ao desativar, deixa de atualizar e de entrar nas consultas e totais. Os seus registos são conservados.",style=MaterialTheme.typography.bodySmall) }
+        item { OutlinedTextField(display,{display=it},label={Text("Nome de apresentação")},placeholder={Text(key?.let(::label) ?: "Local")},singleLine=true,modifier=Modifier.fillMaxWidth().testTag("place-display")) }
+        if (synthetic && id != null) item { SettingsRow(R.drawable.ic_person,"Nome na escala",settings.nameForSlot(id),"edit-name-$id",action=demoName) }
+        if (key != null) item { SettingsRow(R.drawable.ic_euro,"Preço por hora","${euros(java.math.BigDecimal.valueOf(settings.rateAt(key,settings.month.atEndOfMonth()),2))} · ver regra e histórico","place-price-$id",action=price) }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(ScreenSpacing.compact)) {
+                Text("Dias de funcionamento", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
                 Column(Modifier.selectableGroup()) {
                     listOf(
                         OperatingCalendarPolicy.WEEKDAYS_EXCLUDING_PT_HOLIDAYS to "Seg–Sex (encerra fins-de-semana e feriados)",
@@ -420,11 +518,70 @@ internal fun notices(
                 }
             }
         } }
-        item { SettingsRow(R.drawable.ic_calendar,"Cor no Google Calendar",current.googleArgb?.let(::colorName) ?: "Usar a cor do calendário","google-color",action=google) }
+        if (id != null) item { SettingsRow(R.drawable.ic_calendar,"Cor no Google Calendar",current.googleArgb?.let(::colorName) ?: "Usar a cor do calendário","google-color",action=google) }
         item { Text("A morada e a cor são aplicadas ao rever uma importação. Os eventos existentes exigem confirmação de alterações.",style=MaterialTheme.typography.bodySmall) }
-        item { Button(onClick={save(current.copy(enabled=enabled,name=display.trim(),address=address.trim(),mapsUrl=maps.trim(),palette=palette,presetId=presetId,calendarPolicy=selectedPolicy))},enabled=valid,modifier=Modifier.fillMaxWidth().heightIn(min=ScreenSpacing.touchTarget).testTag("save-place")) { Text("Guardar local") } }
+        item {
+            Button(
+                onClick = {
+                    val preference = current.copy(
+                        enabled = enabled, name = display.trim(), address = address.trim(), mapsUrl = maps.trim(),
+                        palette = palette, presetId = presetId, calendarPolicy = selectedPolicy, unpaidBreakMinutes = pause,
+                    )
+                    save(WorkplaceDraft(link.trim(), exactName.trim(), preference))
+                },
+                enabled = valid && !state.savingSources && !state.loading,
+                modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget).testTag("save-place"),
+            ) { Text(if (!synthetic && link.isNotBlank()) "Guardar e obter escala" else "Guardar local") }
+        }
+        if (!synthetic && id != null && id >= 3) item {
+            OutlinedButton(
+                onClick = { confirmRemoval = true }, enabled = !state.savingSources && !state.loading,
+                modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget).testTag("remove-place"),
+            ) { Text("Remover local") }
+        }
         item { OutlinedButton(onClick=cancel,modifier=Modifier.fillMaxWidth().heightIn(min=ScreenSpacing.touchTarget)) { Text("Cancelar") } }
     }
+    if (pickName) NamePicker(availableLabels, dismiss = { pickName = false }) {
+        exactName = it
+        pickName = false
+    }
+    if (confirmRemoval) AlertDialog(
+        onDismissRequest = { confirmRemoval = false },
+        title = { Text("Remover local?") },
+        text = { Text("O local e o link deixam de aparecer nas definições.") },
+        confirmButton = { TextButton(onClick = { confirmRemoval = false; remove() }) { Text("Remover") } },
+        dismissButton = { TextButton(onClick = { confirmRemoval = false }) { Text("Cancelar") } },
+    )
+}
+
+@Composable private fun NamePicker(labels: List<String>, dismiss: () -> Unit, select: (String) -> Unit) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val matches = remember(query, labels) {
+        val tokens = foldTokens(query)
+        labels.filter { label ->
+            val words = foldTokens(label)
+            tokens.all { token -> words.any { it.contains(token) } }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        modifier = Modifier.testTag("name-picker-dialog"),
+        title = { Text("Escolher nome na escala") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(ScreenSpacing.compact)) {
+                OutlinedTextField(query, { query = it }, label = { Text("Pesquisar nome") }, singleLine = true)
+                if (matches.isEmpty()) Text("Nenhum nome encontrado.")
+                else LazyColumn(Modifier.heightIn(max = 280.dp)) {
+                    items(matches) { label ->
+                        TextButton(onClick = { select(label) }, modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget)) {
+                            Text(label)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text("Cancelar") } },
+    )
 }
 @Composable internal fun GoogleColorPicker(settings:Settings,id:Int,cancel:()->Unit,save:(PlacePreference)->Unit) {
     val context=LocalContext.current; val scope=rememberCoroutineScope(); val gateway=remember { AndroidCalendarGateway(context) }

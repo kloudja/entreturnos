@@ -26,6 +26,7 @@ fun encodePersonal(value: PersonalState): String {
             .put("googleArgb", p.googleArgb ?: JSONObject.NULL)
             .put("exactName", p.exactName)
             .put("presetId", p.presetId ?: JSONObject.NULL)
+            .put("unpaidBreak", p.unpaidBreakMinutes ?: JSONObject.NULL)
             .put("calendarPolicy", p.calendarPolicy.name)
         places.put(id.toString(), obj)
     }
@@ -54,6 +55,7 @@ fun decodePersonal(text: String?, a: Long, b: Long): PersonalState {
     for (id in slotIds) {
         val p = placesObj.getJSONObject(id.toString())
         val exactName = p.optString("exactName", "")
+        val unpaidBreakMinutes = if (!p.has("unpaidBreak") || p.isNull("unpaidBreak")) null else p.getInt("unpaidBreak")
         val presetId = if (!p.has("presetId") || p.isNull("presetId")) null else p.getString("presetId").takeIf { it.isNotBlank() }
         val calendarPolicy = p.optString("calendarPolicy", "").takeIf { it.isNotBlank() }
             ?.let { OperatingCalendarPolicy.valueOf(it) }
@@ -69,6 +71,7 @@ fun decodePersonal(text: String?, a: Long, b: Long): PersonalState {
             googleColor = if (p.isNull("googleColor")) null else p.getString("googleColor"),
             googleArgb = if (p.isNull("googleArgb")) null else p.getInt("googleArgb"),
             exactName = exactName,
+            unpaidBreakMinutes = unpaidBreakMinutes,
             presetId = presetId,
             calendarPolicy = calendarPolicy,
         ).also(::validatePlace)
@@ -93,6 +96,7 @@ fun decodePersonal(text: String?, a: Long, b: Long): PersonalState {
 fun validatePlace(p: PlacePreference) {
     require(p.name.length <= 80 && p.address.length <= 300 && p.mapsUrl.length <= 2048 && validMapsUrl(p.mapsUrl) && p.palette in 0..5)
     require(p.exactName.length <= 200)
+    require(p.unpaidBreakMinutes == null || p.unpaidBreakMinutes in 0..240)
     require(p.presetId == null || PresetRegistry.find(p.presetId) != null)
     require((p.googleAccount == null) == (p.googleColor == null))
     if (p.googleColor != null) require(p.googleColor.isNotBlank() && !p.googleAccount.isNullOrBlank() && p.googleArgb != null)

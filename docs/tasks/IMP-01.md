@@ -63,3 +63,31 @@ All real samples remain strictly offline inside gitignored `private/imp-01-sampl
 2. **Local file picker for offline PDFs & photos / visual-AI hybrid route:** `LocalRepository` now handles HTTPS `.xlsx`/`.xlsb`/PDF sources; on-device document picker (`SAF` / iOS file picker) for local PDFs/WhatsApp photos (Colégio Pedro Arrupe, printed Hospital de Dia photos) and authorized visual/AI extraction follow [ai-import.md](../ai-import.md).
 3. **Unconfirmed shift codes & future units:** `M*` (Colégio Pedro Arrupe), `*` (ULS Loures), `M27`/`MT3`/`LFAC`/`Lsv`/`JMéd` (IPO Hospital de Dia), ULS Loures `CAC` hours/rates, IPO salaried night/weekend/overtime pay rules, and **SNS 24** consultancy schedules remain explicitly unguessed pending future confirmation/samples.
 4. **iOS simulator execution of new `KmpXlsb` code:** Windows verified `:kmp-proof:testAndroidHostTest` (JVM host + `commonMain`/`commonTest` compilation); macOS CI will exercise the iOS simulator binary once pushed after owner authorisation.
+
+## Android 0.5.13 field fixes
+
+The local changes are on `task/imp-01-fixes` at base `866da99`. Android uses version code 21 (`0.5.13`).
+
+- **Owner decisions recorded (2026-12-18):** Keep schedule share links manual and private (never embed institutional URLs in public Git/APK artifacts); defer a local file picker (`SAF`) for now (test SISQUAL PDFs via a shareable OneDrive/SharePoint link); authorised for integration onto `main` and Obtainium release `android-v0.5.13`.
+- Alhandra and Forte da Casa use confirmed M and T defaults, with strict in-sheet code validation and explicit per-code overrides. A workplace pause fills gaps in the configured break policy for spreadsheet and SISQUAL imports.
+- The workplace editor brings together the source link, exact name, model, pause and existing workplace settings. The name picker reads cached spreadsheet values locally and requires the user to select or enter the name. A link change selects a separate cache scope. Clearing a link or removing an extra workplace preserves the other slots.
+- Download feedback distinguishes removed sharing links, sign-in pages and other HTML responses. An uncached failure is visible across months. Pause warnings are grouped by workplace within the selected month.
+- **Remaining 0.5.13 gaps:** WhatsApp/camera images (Colégio Pedro Arrupe, printed Hospital de Dia photos) remain unimportable pending the visual/hybrid pipeline; local offline file picking (`SAF`) is deferred; `1drv.ms` personal PDF links remain unverified on-device.
+
+Verification used Windows, JDK 17 and synthetic data.
+
+- `.\scripts\verify-android.ps1` exited 0. All 30 parser checks and 184 Android unit tests passed, including 26 `SyncTest` and 9 `FeatureUiTest` cases. Release lint, unsigned APK assembly and the synthetic asset allowlist check passed.
+- `.\gradlew.bat --offline --no-daemon :kmp-proof:testAndroidHostTest` exited 0 with 9 tests passed.
+- The pause options use selectable rows grouped for accessibility. The Robolectric editor test covers name suggestions, pause selection and saving. Device testing, including interaction with the name picker dialog, remains pending. ADB was blocked by the sandbox and the escalation request was rejected. [Compose radio button guidance](https://developer.android.com/develop/ui/compose/components/radio-button)
+
+### P1 and P2 review follow-up
+
+- Changing the workplace preset resets the combined-code setting. Keeping the preset preserves an explicit legacy setting. The synthetic Loures workbook exercises `M/T` with expected parts of 300 and 180 minutes, both with the original link and with a replacement link.
+- Removed extra workplaces leave an empty entry in the source array. The repository excludes those entries from loaded schedules and includes them when calculating the next source ID. Workplace settings count towards slot occupancy, and the new-workplace editor starts from the target slot's preference. [Compose state guidance](https://developer.android.com/develop/ui/compose/state)
+- Confirmed times that match the sheet legend retain the original evidence. The name picker retains accented variants and collapses case and whitespace duplicates. Workplace saves and removals restore the previous source configuration when the preference write fails with a non-cancellation exception.
+
+Verification used synthetic data on Windows with JDK 17.
+
+- `.\scripts\verify-android.ps1` exited 0 with 31 parser checks and 190 Android unit tests passed. Foundation and discovery checks, release lint, unsigned APK assembly and the synthetic asset allowlist check passed. The first complete run exposed an indentation lint finding in `Preferences.addPlace`. The explicit call syntax resolved it without changing behavior.
+- `.\gradlew.bat --offline --no-daemon :kmp-proof:testAndroidHostTest` exited 0 with 9 tests passed.
+- `adb devices -l` exited 1 because ADB could not create its configuration directory in the sandbox. The escalation request to list devices was rejected. Device validation remains pending.

@@ -89,6 +89,7 @@ class SisqualPdfParser {
         config: SourceConfig,
         includeLeadingContextDay: Boolean = false,
     ): ParseResult {
+        require(config.defaultUnpaidBreakMinutes == null || config.defaultUnpaidBreakMinutes >= 0)
         val bytes = try {
             val size = Files.size(path)
             if (size <= 0 || size > MAX_PDF_BYTES) {
@@ -108,6 +109,7 @@ class SisqualPdfParser {
     ): ParseResult {
         require(config.sourceId.isNotBlank() && config.personKey.isNotBlank() && normalizeName(config.exactName).isNotEmpty())
         require('\u0000' !in config.sourceId && '\u0000' !in config.personKey)
+        require(config.defaultUnpaidBreakMinutes == null || config.defaultUnpaidBreakMinutes >= 0)
         if (bytes.size < 8 || bytes.size > MAX_PDF_BYTES || !String(bytes, 0, 5, Charsets.ISO_8859_1).startsWith("%PDF-")) {
             return ParseResult(emptyList(), listOf(ParseWarning(config.sourceId, null, null, "UNREADABLE_PDF", config.personKey)), 0, 0)
         }
@@ -269,6 +271,7 @@ class SisqualPdfParser {
                         dictionary = config.dictionary,
                         confirmedTimes = normalizedConfirmed,
                         unpaidBreaks = normalizedBreaks,
+                        defaultUnpaidBreakMinutes = config.defaultUnpaidBreakMinutes,
                         allowCombined = config.allowCombinedCodes,
                     )
                     if (resolved.nonWorkingOnly) continue
@@ -364,6 +367,7 @@ class SisqualPdfParser {
         dictionary: CodeDictionary,
         confirmedTimes: Map<String, ConfirmedTimes>,
         unpaidBreaks: Map<String, Int>,
+        defaultUnpaidBreakMinutes: Int?,
         allowCombined: Boolean,
     ): CellInterpretation {
         if (tokens.isEmpty()) return CellInterpretation(nonWorkingOnly = true)
@@ -444,7 +448,7 @@ class SisqualPdfParser {
                 }
                 else -> return CellInterpretation(unknown = true)
             }
-            val pause = unpaidBreaks[folded] ?: leg?.unpaidBreakMinutes ?: dict?.unpaidBreakMinutes
+            val pause = unpaidBreaks[folded] ?: leg?.unpaidBreakMinutes ?: dict?.unpaidBreakMinutes ?: defaultUnpaidBreakMinutes
             parts += ResolvedPart(code, start, end, pause, legendRef, basis, overrideWarn)
         }
         return CellInterpretation(parts = parts, modifiers = modifiers.distinct())

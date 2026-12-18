@@ -75,9 +75,19 @@ class PersonalInputs(private val context: Context) {
     private val packaged: JSONObject? by lazy {
         if (BuildConfig.PERSONAL_DATA) context.assets.open("bootstrap.json").bufferedReader().use { JSONObject(it.readText()) } else null
     }
-    private fun storedConfig(): JSONObject? = try {
-        JSONObject(AtomicFile(stored).readFully().decodeToString())
+    private fun readStoredConfig(): String? = try {
+        AtomicFile(stored).readFully().decodeToString()
     } catch (_: FileNotFoundException) { null }
+
+    private fun storedConfig(): JSONObject? = readStoredConfig()?.let(::JSONObject)
+
+    internal fun backupConfig(): String? = synchronized(persistenceLock) { readStoredConfig() }
+
+    internal fun restoreConfig(raw: String?) = synchronized(persistenceLock) {
+        if (raw == null) java.nio.file.Files.deleteIfExists(stored.toPath())
+        else stored.replaceJson(JSONObject(raw))
+        Unit
+    }
 
     private fun currentConfig(): JSONObject? {
         val previous = storedConfig()
@@ -142,6 +152,51 @@ class PersonalInputs(private val context: Context) {
         }
     }
 
+    internal fun saveSlot(slot: Int, url: String, name: String, displayName: String, presetId: String?) {
+        val trimmedUrl = url.trim()
+        val trimmedName = name.trim()
+        require(trimmedName.length <= MAX_NAME_LENGTH)
+        require(trimmedUrl.isEmpty() || (isSharePointLink(trimmedUrl) && trimmedName.isNotEmpty()))
+        updateSlot(slot) { old ->
+            if (trimmedUrl.isEmpty()) return@updateSlot null
+            val oldPresetId = old?.optString("presetId")?.takeIf { it.isNotBlank() }
+            val presetChanged = old == null || oldPresetId != presetId
+            val source = if (old?.optString("shareUrl") == trimmedUrl) JSONObject(old.toString()) else {
+                JSONObject()
+                    .put("shareUrl", trimmedUrl)
+                    .put("cacheScope", sha256(trimmedUrl.encodeToByteArray()))
+                    .put("breaks", old?.optJSONObject("breaks") ?: JSONObject())
+                    .put("times", old?.optJSONObject("times") ?: JSONObject())
+            }
+            if (presetChanged) {
+                source.put("combined", PresetRegistry.find(presetId)?.allowCombinedCodes ?: true)
+            } else if (old.has("combined")) {
+                source.put("combined", old.optBoolean("combined"))
+            }
+            source.put("name", trimmedName)
+            if (displayName.isBlank()) source.remove("displayName") else source.put("displayName", displayName.trim())
+            if (presetId == null) source.remove("presetId") else source.put("presetId", presetId)
+            source
+        }
+    }
+
+    internal fun clearSlot(slot: Int) = updateSlot(slot) { null }
+
+    private fun updateSlot(slot: Int, update: (JSONObject?) -> JSONObject?) = synchronized(persistenceLock) {
+        require(slot in 1..MAX_WORKPLACES)
+        val config = currentConfig() ?: JSONObject()
+        val sources = config.optJSONArray("sources") ?: JSONArray()
+        val updated = update(sources.optJSONObject(slot - 1))
+        if (updated == null && sources.isNull(slot - 1) &&
+            (slot <= 2 || slot <= sources.length())) return@synchronized
+
+        while (sources.length() < maxOf(2, slot)) sources.put(JSONObject.NULL)
+        sources.put(slot - 1, updated ?: JSONObject.NULL)
+        // Keep removed slots in the array so their source IDs stay reserved.
+        config.put("sources", sources).put("configuredInApp", true)
+        stored.replaceJson(config)
+    }
+
     fun defaults(): Settings = synchronized(persistenceLock) {
         val config = currentConfig() ?: return@synchronized Settings()
         val sources = config.getJSONArray("sources")
@@ -152,10 +207,10 @@ class PersonalInputs(private val context: Context) {
             val obj = sources.optJSONObject(i - 1)
             val nm = obj?.optString("name").orEmpty()
             if (i >= 3 && nm.isNotBlank()) extraNames[i] = nm
-            if (sources.length() > 2 || obj?.optString("presetId")?.isNotBlank() == true || obj?.optString("displayName")?.isNotBlank() == true) {
-                val presetId = obj?.optString("presetId")?.takeIf { it.isNotBlank() }
+            if (obj != null && (i >= 3 || obj.optString("presetId").isNotBlank() || obj.optString("displayName").isNotBlank())) {
+                val presetId = obj.optString("presetId").takeIf { it.isNotBlank() }
                 val preset = PresetRegistry.find(presetId)
-                val displayName = obj?.optString("displayName")?.takeIf { it.isNotBlank() } ?: preset?.displayName.orEmpty()
+                val displayName = obj.optString("displayName").ifBlank { preset?.displayName.orEmpty() }
                 extraPlaces[i] = PlacePreference(
                     name = displayName,
                     palette = (i - 1) % paletteNames.size,
@@ -165,8 +220,8 @@ class PersonalInputs(private val context: Context) {
                 )
             }
         }
-        val personal = if (extraPlaces.size > 2 || extraPlaces.values.any { it.presetId != null || it.name.isNotBlank() }) {
-            PersonalState(places = extraPlaces)
+        val personal = if (extraPlaces.isNotEmpty()) {
+            PersonalState(places = PersonalState().places + extraPlaces)
         } else null
         val settings = Settings(
             name1 = sources.optJSONObject(0)?.optString("name").orEmpty(),
@@ -314,11 +369,30 @@ class Preferences(private val context: Context) {
             p[personal] = encodePersonal(current.copy(places = current.places + (slot to updatedPlace)))
         }
     }
+    internal suspend fun saveWorkplace(slot: Int, preference: PlacePreference, exactName: String) {
+        require(slot in 1..MAX_WORKPLACES)
+        val name = exactName.trim()
+        val updated = preference.copy(name = preference.name.trim(), exactName = name).also(::validatePlace)
+        edit { p ->
+            when (slot) {
+                1 -> p[n1] = name
+                2 -> p[n2] = name
+                else -> {
+                    val names = decodeExtraNames(p[extraNamesKey])
+                    val next = if (name.isBlank()) names - slot else names + (slot to name)
+                    if (next.isEmpty()) p.remove(extraNamesKey) else p[extraNamesKey] = encodeExtraNames(next)
+                }
+            }
+            val current = state(p)
+            p[personal] = encodePersonal(current.copy(places = current.places + (slot to updated)))
+        }
+    }
     suspend fun addPlace(displayName: String = "", presetId: String? = null, exactName: String = ""): Int {
         val preset = PresetRegistry.find(presetId)
         require((presetId == null || preset != null) && exactName.trim().length <= MAX_NAME_LENGTH)
         var createdSlot = 3
-        edit { p ->
+
+        edit(action = { p ->
             val current = state(p)
             createdSlot = (current.places.keys.maxOrNull() ?: 2) + 1
             require(createdSlot <= MAX_WORKPLACES)
@@ -337,7 +411,7 @@ class Preferences(private val context: Context) {
                 map[createdSlot] = exactName.trim()
                 p[extraNamesKey] = encodeExtraNames(map)
             }
-        }
+        })
         return createdSlot
     }
     internal suspend fun syncConfiguredSources(sources: List<ScheduleSourceInput>) {
@@ -404,7 +478,8 @@ class Preferences(private val context: Context) {
         require(id in 3..MAX_WORKPLACES)
         edit { p ->
             val current = state(p)
-            p[personal] = encodePersonal(current.copy(places = current.places - id))
+            val remaining = (current.places - id).ifEmpty { PersonalState().places }
+            p[personal] = encodePersonal(current.copy(places = remaining))
             val map = decodeExtraNames(p[extraNamesKey]).toMutableMap()
             map.remove(id)
             if (map.isEmpty()) p.remove(extraNamesKey) else p[extraNamesKey] = encodeExtraNames(map)
@@ -481,7 +556,6 @@ data class Snapshot(val sources: List<SourceData>) {
 fun label(id: String) = when (id) {
     "source-1" -> "Alhandra"
     "source-2" -> "Forte da Casa"
-    "source-3" -> "ULS Loures"
     "demo-1" -> "Local A"
     "demo-2" -> "Local B"
     "demo-3" -> "Local C"
@@ -504,7 +578,7 @@ class LocalRepository(private val context: Context,
 
     private fun candidateSlots(settings: Settings): List<Int> {
         if (settings.synthetic) return listOf(1, 2)
-        val configuredMax = if (customInput) 2 else personalInputs.sourceCount()
+        val configuredMax = configuredSlotCount()
         return ((1..configuredMax).toSet() + settings.placeSlots()).sorted()
     }
 
@@ -558,15 +632,16 @@ class LocalRepository(private val context: Context,
                 exactName = exactName,
                 unpaidBreakByCode = breaks,
                 confirmedTimesByCode = times,
-            ).copy(allowCombinedCodes = allowCombined)
+            ).copy(allowCombinedCodes = allowCombined, defaultUnpaidBreakMinutes = settings.place(id).unpaidBreakMinutes)
         }
         return SourceConfig(
             sourceId = id,
             personKey = APP_PERSON_KEY,
             exactName = exactName,
-            allowCombinedCodes = data?.optBoolean("combined", data == null) ?: true,
+            allowCombinedCodes = data?.optBoolean("combined", false) ?: true,
             unpaidBreakByCode = breaks,
             confirmedTimesByCode = times,
+            defaultUnpaidBreakMinutes = settings.place(id).unpaidBreakMinutes,
         )
     }
     private fun demoSeed(i: Int): File = synchronized(guardFor(i)) {
@@ -584,18 +659,49 @@ class LocalRepository(private val context: Context,
     private fun JSONObject.time(key: String): Long? = if (has(key)) getLong(key) else null
 
     fun hasOnlineSources(): Boolean {
-        val count = if (customInput) 2 else personalInputs.sourceCount()
+        val count = configuredSlotCount()
         return (1..count).any { sourceInput(it)?.optString("shareUrl")?.isNotBlank() == true }
     }
 
+    internal fun configuredSlotCount(): Int = if (customInput) 2 else personalInputs.sourceCount()
+
     internal suspend fun sourceLinks(minCount: Int = 2): List<String> = withContext(Dispatchers.IO) {
-        val count = maxOf(minCount, if (customInput) 2 else personalInputs.sourceCount())
+        val count = maxOf(minCount, configuredSlotCount())
         (1..count).map { sourceInput(it)?.optString("shareUrl").orEmpty() }
     }
+
+    internal suspend fun backupConfig(): String? = withContext(Dispatchers.IO) { personalInputs.backupConfig() }
+
+    internal suspend fun restoreConfig(raw: String?) = withContext(Dispatchers.IO) { personalInputs.restoreConfig(raw) }
 
     internal suspend fun configureSources(sources: List<ScheduleSourceInput>) = withContext(Dispatchers.IO) {
         personalInputs.save(sources)
         storageFailures.clear()
+    }
+
+    internal suspend fun saveWorkplaceSlot(slot: Int, draft: WorkplaceDraft) = withContext(Dispatchers.IO) {
+        personalInputs.saveSlot(slot, draft.link, draft.exactName, draft.preference.name, draft.preference.presetId)
+        storageFailures.remove(slot)
+        Unit
+    }
+
+    internal suspend fun clearWorkplaceSlot(slot: Int) = withContext(Dispatchers.IO) {
+        require(slot in 3..MAX_WORKPLACES)
+        personalInputs.clearSlot(slot)
+        storageFailures.remove(slot)
+        Unit
+    }
+
+    internal suspend fun personLabels(slot: Int): List<String> = withContext(Dispatchers.IO) {
+        try {
+            val data = sourceInput(slot) ?: return@withContext emptyList()
+            val file = cached(slot, data, metadata(slot, data)) ?: return@withContext emptyList()
+            escala.listPersonLabels(file.toPath())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     /** Sources run independently. Only a fully read candidate (.xlsx or .xlsb) can change the atomic pointer. */

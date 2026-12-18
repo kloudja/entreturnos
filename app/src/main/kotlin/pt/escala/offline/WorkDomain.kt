@@ -1,12 +1,15 @@
 package pt.escala.offline
 
 import escala.OperatingCalendarPolicy
+import escala.PresetRegistry
 import escala.Shift
 import escala.normalizeName
 import java.math.BigDecimal
 import java.math.RoundingMode
+import java.text.Normalizer
 import java.time.*
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 
 val LISBON: ZoneId = ZoneId.of("Europe/Lisbon")
 val RATE_BEGIN: LocalDate = LocalDate.of(1900, 1, 1)
@@ -34,6 +37,7 @@ data class PlacePreference(
     val exactName: String = "",
     val presetId: String? = null,
     val calendarPolicy: OperatingCalendarPolicy = OperatingCalendarPolicy.WEEKDAYS_EXCLUDING_PT_HOLIDAYS,
+    val unpaidBreakMinutes: Int? = null,
 )
 enum class Attendance { AUTO, DONE, MISSED }
 data class ExtraPeriod(val start: LocalTime, val end: LocalTime) {
@@ -65,7 +69,10 @@ data class PersonalState(val globalRates: List<RatePoint> = listOf(RatePoint(RAT
 }
 fun Settings.configuration() = personal ?: PersonalState.legacy(rate1Cents, rate2Cents)
 fun Settings.place(id: String) = configuration().place(id)
-fun Settings.placeName(id: String) = place(id).name.ifBlank { label(id) }
+fun Settings.placeName(id: String): String {
+    val preference = place(id)
+    return preference.name.ifBlank { PresetRegistry.find(preference.presetId)?.displayName.orEmpty() }.ifBlank { label(id) }
+}
 fun Settings.rateAt(id: String, date: LocalDate) = configuration().rate(id, date)
 fun Settings.enabled(id: String) = place(id).enabled
 fun Settings.calendarPolicy(id: String): OperatingCalendarPolicy = place(id).calendarPolicy
@@ -77,6 +84,45 @@ fun Settings.nameForSlot(slot: Int): String = when (slot) {
     else -> namesBySlot[slot]?.takeIf { it.isNotBlank() } ?: configuration().places[slot]?.exactName.orEmpty()
 }
 fun Settings.nameForSource(sourceId: String): String = nameForSlot(sourceSlot(sourceId) ?: if (sourceId.endsWith("1")) 1 else 2)
+
+internal fun Settings.hasWorkplace(slot: Int, sourceLinks: List<String>): Boolean {
+    val preference = place("source-$slot")
+    return !sourceLinks.getOrNull(slot - 1).isNullOrBlank() ||
+        nameForSlot(slot).isNotBlank() || preference.name.isNotBlank() || preference.presetId != null ||
+        !preference.enabled || preference.address.isNotBlank() || preference.mapsUrl.isNotBlank() ||
+        preference.rates != null || preference.googleAccount != null || preference.unpaidBreakMinutes != null
+}
+
+internal fun nextWorkplaceSlot(settings: Settings, sourceLinks: List<String>): Int? {
+    if (!settings.hasWorkplace(1, sourceLinks)) return 1
+    if (!settings.hasWorkplace(2, sourceLinks)) return 2
+    val highestUsed = maxOf(
+        2, sourceLinks.size,
+        settings.configuration().places.keys.maxOrNull() ?: 2,
+        settings.namesBySlot.keys.maxOrNull() ?: 2,
+    )
+    if (highestUsed < MAX_WORKPLACES) return highestUsed + 1
+    return (3..MAX_WORKPLACES).firstOrNull { !settings.hasWorkplace(it, sourceLinks) }
+}
+
+private val nameDiacritics = Regex("\\p{InCombiningDiacriticalMarks}+")
+private val nameSeparators = Regex("[\\s\\p{Z},.;:()]+")
+
+internal fun foldTokens(value: String): List<String> = Normalizer.normalize(value, Normalizer.Form.NFD)
+    .replace(nameDiacritics, "").lowercase(Locale.ROOT).split(nameSeparators).filter(String::isNotBlank)
+
+internal fun suggestNames(entered: String, labels: List<String>): List<String> {
+    val enteredTokens = foldTokens(entered)
+    if (enteredTokens.isEmpty()) return emptyList()
+    val normalized = normalizeName(entered)
+    return labels.asSequence().filter { label ->
+        val tokens = foldTokens(label)
+        tokens.isNotEmpty() && normalizeName(label) != normalized &&
+            (tokens.containsAll(enteredTokens) || enteredTokens.containsAll(tokens) ||
+                (enteredTokens.size >= 2 && tokens.size >= 2 &&
+                    enteredTokens.first() == tokens.first() && enteredTokens.last() == tokens.last()))
+    }.distinctBy(::foldTokens).take(5).toList()
+}
 fun Settings.anyContinuousPlace(source: String? = null): Boolean {
     val ids = if (source != null) listOf(source) else sourceIds().filter(::enabled)
     return ids.any { calendarPolicy(it) == OperatingCalendarPolicy.CONTINUOUS_24_7 }

@@ -1,6 +1,6 @@
 # Existing Android distribution
 
-Android 0.5.11, version code 19, was tagged from `0b62fdc` (following 0.5.10, version code 18, from `879ade1`). The generic APK channel serves existing Obtainium users from the dedicated public repository `kloudja/entreturnos` (default branch `main`, migrated off the temporary `android` branch in `kloudja/o-meu-mes` by owner decision P-01 on 2026-11-28). Coordinated store publication has its own acceptance and approval. [Release 0.5.11](https://github.com/kloudja/entreturnos/releases/tag/android-v0.5.11) · [Store gates](validation.md)
+Android 0.5.13, version code 21, is prepared on `main` following 0.5.12 (`866da99`, version code 20) and 0.5.11 (`0b62fdc`, version code 19) (and 0.5.10, version code 18, from `879ade1`). The generic APK channel serves existing Obtainium users from the dedicated public repository `kloudja/entreturnos` (default branch `main`, migrated off the temporary `android` branch in `kloudja/o-meu-mes` by owner decision P-01 on 2026-11-28). Coordinated store publication has its own acceptance and approval. [Release 0.5.12](https://github.com/kloudja/entreturnos/releases/tag/android-v0.5.12) · [Store gates](validation.md)
 
 For completed, authorised implementations for the legacy channel:
 

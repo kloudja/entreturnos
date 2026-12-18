@@ -56,7 +56,8 @@ class MainActivity : ComponentActivity() {
     EscalaTheme(darkTheme = appearance.isDark(isSystemInDarkTheme())) {
         EscalaUi(state, vm::month, { a, b -> vm.names(a, b) }, { vm.demo(it) }, vm::refresh, { a, b -> vm.rates(a, b) }, vm::cancelRefresh,
             { id,p -> vm.place(id,p) }, { id,cents,from,inherit -> vm.price(id,cents,from,inherit) }, { s,e -> vm.editShift(s,e) },now,
-            appearance = appearance, onAppearance = { vm.setAppearance(it) }, onConfigureSources = vm::configureSources,
-            onNameForSlot = vm::nameForSlot, onAddPlace = { display, preset -> vm.addPlace(display, preset) })
+            appearance = appearance, onAppearance = { vm.setAppearance(it) },
+            onNameForSlot = vm::nameForSlot, onSaveWorkplace = { slot, draft -> vm.saveWorkplace(slot, draft) },
+            onRemoveWorkplace = vm::removeWorkplace, loadPersonLabels = vm::personLabelsForSlot)
     }
 }

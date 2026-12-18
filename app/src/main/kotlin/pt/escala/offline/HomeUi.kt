@@ -37,7 +37,7 @@ internal fun HomeScreen(
     reset: () -> Unit,
     openDate: (LocalDate) -> Unit = {},
     header: (@Composable () -> Unit)? = null,
-    configureSources: () -> Unit = {},
+    openWorkplaceEditor: () -> Unit = {},
 ) {
     val preferences = state.settings
     val month = preferences.month
@@ -89,7 +89,7 @@ internal fun HomeScreen(
         if (state.needsSources) item(key = "sources-needed") {
             Panel {
                 PageTitle("Configure a sua escala", "Adicione o link do SharePoint e o seu nome na escala de cada local onde trabalha.")
-                Button(onClick = configureSources, modifier = Modifier.testTag("home-configure-sources")) { Text("Configurar fontes") }
+                Button(onClick = openWorkplaceEditor, modifier = Modifier.testTag("home-configure-sources")) { Text("Configurar fontes") }
             }
         }
         if (!state.needsSources && (state.error == null || next.isNotEmpty())) item(key = "next-shift") {

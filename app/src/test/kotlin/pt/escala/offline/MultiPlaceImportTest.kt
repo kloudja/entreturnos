@@ -1,30 +1,286 @@
 package pt.escala.offline
 
 import android.app.Application
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import escala.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.math.BigDecimal
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
+import java.security.cert.Certificate
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import java.util.concurrent.Executors
+import javax.net.ssl.HttpsURLConnection
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28, 34])
 class MultiPlaceImportTest {
     private val context get() = ApplicationProvider.getApplicationContext<Application>()
+
+    private suspend fun cleanWorkplacePreferences(): Preferences {
+        val prefs = Preferences(context)
+        prefs.demo(DemoScenario.STANDARD)
+        prefs.flow.first().placeSlots().filter { it >= 3 }.forEach { prefs.removePlace(it) }
+        for (slot in 1..2) prefs.saveWorkplace(slot, PlacePreference(palette = slot - 1), "")
+        return prefs
+    }
+
+    @Test fun sharePointHtmlErrorsAreClassifiedWithoutWritingTheBody() = runBlocking {
+        val cases = listOf(
+            "<html>THIS LINK HAS BEEN REMOVED</html>" to "linkRemoved",
+            "<html>access to this document has been removed<form>Sign in</form></html>" to "linkRemoved",
+            "<html>login.microsoftonline</html>" to "signin",
+            "<html><form>Sign in</form></html>" to "signin",
+            "<html><input type=\"password\"></html>" to "signin",
+            "<html>Unexpected synthetic page</html>" to "html",
+            "" to "invalid",
+        )
+        val target = File(context.cacheDir, "synthetic-html-response")
+        for ((html, reason) in cases) {
+            val downloader = HttpsOfficialDownloader(open = { url: URL ->
+                object : HttpsURLConnection(url) {
+                    override fun connect() {}
+                    override fun disconnect() {}
+                    override fun usingProxy() = false
+                    override fun getCipherSuite() = "synthetic"
+                    override fun getLocalCertificates(): Array<Certificate>? = null
+                    override fun getServerCertificates(): Array<Certificate> = emptyArray()
+                    override fun getResponseCode() = 200
+                    override fun getContentType() = "TEXT/HTML; charset=utf-8"
+                    override fun getInputStream() = html.byteInputStream()
+                }
+            })
+            val failure = runCatching { downloader.fetch("https://example.sharepoint.com/synthetic", target, null) }.exceptionOrNull()
+            assertEquals(reason, (failure as? FetchFailure)?.reason)
+            assertFalse(target.exists())
+        }
+        assertEquals(
+            "O SharePoint indica que este link foi removido ou deixou de estar partilhado. Peça um novo link «Qualquer pessoa com a ligação pode ver» e substitua-o nas definições do local.",
+            fetchMessage("linkRemoved", false),
+        )
+        assertEquals(
+            "O link abre uma página do SharePoint em vez do ficheiro (pode exigir início de sessão). No browser pode funcionar porque tem sessão iniciada. Use um link «Qualquer pessoa com a ligação».",
+            fetchMessage("signin", false),
+        )
+        assertEquals(fetchMessage("signin", false), fetchMessage("html", false))
+    }
+
+    @Test fun noticesCollapsePauseWarningsAndShowUncachedErrorsOutsideTheSelectedMonth() {
+        val month = YearMonth.of(2032, 5)
+        val pauseCodes = listOf("BREAK_UNCONFIRMED", "BREAK_POLICY_CONFLICT", "INVALID_BREAK")
+        val warnings = pauseCodes.mapIndexed { index, code ->
+            ParseWarning("source-1", 1, null, code, APP_PERSON_KEY, month, month.atDay(index + 1))
+        } + ParseWarning("source-1", null, null, "PERSON_NOT_FOUND_IN_SOURCE", APP_PERSON_KEY, month)
+        val snapshot = Snapshot(listOf(
+            SourceData("source-1", ParseResult(emptyList(), warnings, 1, 1), cachedAt = 1),
+            SourceData("source-2", ParseResult(emptyList(), emptyList(), 0, 0), cachedAt = 0, fetchError = "linkRemoved"),
+        ))
+        val placeName: (String) -> String = { "Local fictício ${sourceSlot(it)}" }
+        val firstPlace = personalNotices(snapshot, month, "source-1", placeName)
+        assertEquals(2, firstPlace.size)
+        val pause = firstPlace.single { it.message.contains("Pausa") }
+        assertNull(pause.date)
+        assertTrue(pause.message.contains("Definições › Local fictício 1 › Pausa"))
+        assertTrue(pause.message.contains("«Sem pausa»"))
+        assertTrue(firstPlace.any { it.message.contains("escolha o seu nome da lista") })
+        for (selectedMonth in listOf(month, month.plusMonths(1))) {
+            val uncached = personalNotices(snapshot, selectedMonth, "source-2", placeName).single()
+            assertEquals("Local fictício 2: ${fetchMessage("linkRemoved", false)}", uncached.message)
+            assertNull(uncached.date)
+        }
+    }
+
+    @Test fun nameSuggestionsUseTokensAndLeaveTheSelectionToTheUser() {
+        val labels = listOf("Á B C", "A C", "A D C", "A B D C", "B C D", "Á D C", "A E C", "A F C", "A G C", "a b c")
+        assertEquals(labels.take(4) + "A E C", suggestNames("A B C", labels))
+        assertEquals(listOf("Pessoa Éxemplo"), suggestNames("exemplo", listOf("Pessoa Éxemplo", "Modelo Outra")))
+        assertTrue(suggestNames(" ., ", labels).isEmpty())
+    }
+
+    @Test fun personalCodecPreservesNullZeroAndPositivePausesAndReadsBothLegacySchemas() {
+        val state = PersonalState(places = mapOf(
+            1 to PlacePreference(unpaidBreakMinutes = null),
+            2 to PlacePreference(unpaidBreakMinutes = 0),
+            3 to PlacePreference(unpaidBreakMinutes = 30),
+        ))
+        val encoded = encodePersonal(state)
+        assertEquals(state, decodePersonal(encoded, 1600, 1600))
+        val legacy = JSONObject(encoded)
+        val places = legacy.getJSONObject("places")
+        places.getJSONObject("2").remove("unpaidBreak")
+        assertNull(decodePersonal(legacy.toString(), 1600, 1600).places.getValue(2).unpaidBreakMinutes)
+        legacy.put("schema", 1)
+        assertNull(decodePersonal(legacy.toString(), 1600, 1600).places.getValue(2).unpaidBreakMinutes)
+        assertThrows(IllegalArgumentException::class.java) { validatePlace(PlacePreference(unpaidBreakMinutes = 241)) }
+    }
+
+    @Test fun workplaceEditsPreserveOtherSlotsAndReparseTheCacheWithTheNewPause() = runBlocking {
+        val repository = LocalRepository(context, OfficialDownloader { url, destination, _ ->
+            context.assets.open("demo-1.xlsx").use { input -> destination.outputStream().use { input.copyTo(it) } }
+            Download(false, Validators(url))
+        })
+        val inputs = PersonalInputs(context)
+        val prefs = cleanWorkplacePreferences()
+        val person = "Pessoa Exemplo"
+        val original = WorkplaceDraft("https://example.sharepoint.com/synthetic-1", person, PlacePreference())
+        suspend fun save(slot: Int, draft: WorkplaceDraft) {
+            repository.saveWorkplaceSlot(slot, draft)
+            prefs.saveWorkplace(slot, draft.preference, draft.exactName)
+        }
+        for (slot in 1..3) {
+            assertEquals(slot, nextWorkplaceSlot(prefs.flow.first(), repository.sourceLinks()))
+            save(slot, original.copy(link = "https://example.sharepoint.com/synthetic-$slot"))
+        }
+        val first = inputs.source(1).toString()
+        val third = inputs.source(3).toString()
+        val secondScope = inputs.source(2)!!.getString("cacheScope")
+        repository.refresh(prefs.flow.first())
+        val before = repository.load(prefs.flow.first()).sources.single { it.id == "source-2" }
+        assertTrue(before.result.shifts.isNotEmpty())
+        assertTrue(before.result.shifts.all { it.workedMinutes == null })
+        assertTrue(person in repository.personLabels(2))
+        val second = original.copy(link = "https://example.sharepoint.com/synthetic-2")
+        save(2, second.copy(preference = PlacePreference(name = " Local fictício ", unpaidBreakMinutes = 30)))
+        assertEquals(secondScope, inputs.source(2)!!.getString("cacheScope"))
+        assertEquals("Local fictício", prefs.flow.first().placeName("source-2"))
+        val after = repository.load(prefs.flow.first()).sources.single { it.id == "source-2" }
+        assertEquals(before.cachedAt, after.cachedAt)
+        assertEquals(before.result.shifts.map { it.elapsedMinutes - 30 }, after.result.shifts.map { it.workedMinutes })
+        save(2, second.copy(link = "https://example.sharepoint.com/synthetic-replacement"))
+        assertNotEquals(secondScope, inputs.source(2)!!.getString("cacheScope"))
+        assertEquals(first, inputs.source(1).toString())
+        assertEquals(third, inputs.source(3).toString())
+        assertTrue(repository.personLabels(2).isEmpty())
+
+        repository.clearWorkplaceSlot(3)
+        prefs.removePlace(3)
+        assertNull(inputs.source(3))
+        assertFalse(3 in prefs.flow.first().placeSlots())
+        assertEquals(first, inputs.source(1).toString())
+        val remainingLinks = repository.sourceLinks()
+        assertTrue(remainingLinks[1].endsWith("synthetic-replacement"))
+        assertEquals("", remainingLinks[2])
+        assertEquals(4, nextWorkplaceSlot(prefs.flow.first(), remainingLinks))
+        assertTrue(repository.load(prefs.flow.first()).sources.none { it.id == "source-3" })
+        save(2, second.copy(link = "", exactName = ""))
+        assertNull(inputs.source(2))
+        assertEquals("", prefs.flow.first().nameForSlot(2))
+    }
+
+    @Test fun changingToLouresPresetEnablesCombinedShiftsForEitherLink() = runBlocking {
+        val name = "Pessoa Sintética"
+        val link = "https://example.sharepoint.com/synthetic-loures"
+        val workbook = syntheticLouresXlsb(name)
+        val repository = LocalRepository(context, OfficialDownloader { url, destination, _ ->
+            destination.writeBytes(workbook)
+            Download(false, Validators(url))
+        })
+        val inputs = PersonalInputs(context)
+        val settings = Settings(name1 = name, month = YearMonth.of(2032, 5))
+        inputs.save(listOf(ScheduleSourceInput(link, name)))
+        val legacyConfig = repository.backupConfig()
+        for (newLink in listOf(link, "$link-replacement")) {
+            repository.restoreConfig(legacyConfig)
+            val legacy = inputs.source(1)!!
+            assertFalse(legacy.getBoolean("combined"))
+            assertFalse(legacy.has("presetId"))
+            val draft = WorkplaceDraft(newLink, name, PlacePreference(presetId = PresetRegistry.PRECISE_ULS_LOURES))
+            repository.saveWorkplaceSlot(1, draft)
+
+            assertTrue(inputs.source(1)!!.getBoolean("combined"))
+            repository.refresh(settings)
+            val shifts = repository.load(settings).sources.single().result.shifts
+            assertEquals(listOf(300L, 180L), shifts.map { it.workedMinutes })
+        }
+    }
+
+    @Test fun workplaceAllocationPreservesSettingsAndReusesGapsOnlyAtCapacity() {
+        val settings = Settings(personal = PersonalState(places = mapOf(
+            1 to PlacePreference(address = "Rua Fictícia"),
+            2 to PlacePreference(unpaidBreakMinutes = 0),
+        )))
+        assertEquals(4, nextWorkplaceSlot(settings, List(3) { "" }))
+        assertEquals(3, nextWorkplaceSlot(settings, List(MAX_WORKPLACES) { "" }))
+    }
+
+    @Test fun sourceConfigCanBeRestoredAfterAnUpdateOrFirstSave() = runBlocking {
+        val repository = LocalRepository(context)
+        val draft = WorkplaceDraft("https://example.sharepoint.com/synthetic", "Pessoa Exemplo", PlacePreference())
+        val absent = repository.backupConfig()
+        assertNull(absent)
+        repository.saveWorkplaceSlot(3, draft)
+        val saved = repository.backupConfig()
+        assertNotNull(saved)
+        repository.clearWorkplaceSlot(3)
+
+        repository.restoreConfig(saved)
+        assertEquals(draft.link, repository.sourceLinks()[2])
+        repository.restoreConfig(absent)
+        assertNull(repository.backupConfig())
+        assertEquals(2, repository.configuredSlotCount())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun savingTheFirstWorkplaceImmediatelyDownloadsItsSchedule() = runBlocking {
+        val main = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        val store = ViewModelStore()
+        Dispatchers.setMain(main)
+        try {
+            val prefs = cleanWorkplacePreferences()
+            val repository = LocalRepository(context, OfficialDownloader { url, destination, _ ->
+                context.assets.open("demo-1.xlsx").use { input -> destination.outputStream().use { input.copyTo(it) } }
+                Download(false, Validators(url))
+            })
+            val provider = ViewModelProvider(store, object : ViewModelProvider.Factory {
+                override fun <T : androidx.lifecycle.ViewModel> create(modelClass: Class<T>): T {
+                    @Suppress("UNCHECKED_CAST")
+                    return ScheduleViewModel(context, repository, prefs) as T
+                }
+            })
+            val vm = withContext(main) { provider[ScheduleViewModel::class.java] }
+            withTimeout(15_000) { vm.state.first { it.needsSources && !it.loading } }
+            val link = "https://example.sharepoint.com/first-synthetic-workplace"
+            val draft = WorkplaceDraft(link, "Pessoa Exemplo", PlacePreference(unpaidBreakMinutes = 30))
+            withContext(main) { vm.saveWorkplace(null, draft) }
+            val ready = withTimeout(15_000) {
+                vm.state.first { !it.loading && !it.refreshing && it.snapshot?.sources?.singleOrNull()?.confirmedAt != null }
+            }
+            assertEquals(1, ready.sourcesSaved)
+            assertEquals(listOf(link, ""), ready.sourceLinks)
+            assertEquals("Pessoa Exemplo", ready.settings.nameForSlot(1))
+            val shifts = requireNotNull(ready.snapshot).shifts
+            assertTrue(shifts.isNotEmpty())
+            assertTrue(shifts.all { it.workedMinutes == it.elapsedMinutes - 30 })
+        } finally {
+            withContext(main) { store.clear() }
+            Dispatchers.resetMain()
+            main.close()
+        }
+    }
 
     /** Minimal synthetic .xlsb builder for Android LocalRepository multi-source tests (100% synthetic data). */
     private fun syntheticLouresXlsb(personName: String): ByteArray {

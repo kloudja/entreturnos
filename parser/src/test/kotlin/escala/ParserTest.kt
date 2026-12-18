@@ -3,6 +3,7 @@ package escala
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.YearMonth
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -68,6 +69,54 @@ fun main(args: Array<String>) {
     var count = 0
     fun test(name: String, block: () -> Unit) { block(); count++; println("PASS $name") }
     fun parse(s: FakeSheet, c: SourceConfig = explicit) = parser.parse(fixture(dir, listOf(s)), c)
+    test("legacy workplace presets supply defaults, preserve strict legends and accept explicit overrides") {
+        val sheet = base(shifts = mapOf(
+            "H4" to "M/T", "I4" to "A", "A8" to "M - 08h00 às 13h00", "A9" to "T - 14h00 às 18h00",
+        ))
+        for (presetId in listOf(PresetRegistry.PRECISE_ALHANDRA, PresetRegistry.PRECISE_FORTE_DA_CASA)) {
+            val preset = requireNotNull(PresetRegistry.find(presetId))
+            val config = preset.toSourceConfig("workplace", "synthetic-person", "Pessoa Exemplo")
+            check(config.dictionary.isEmpty && config.requireInSheetLegend && config.allowCombinedCodes)
+            val defaults = parse(sheet, config.copy(defaultUnpaidBreakMinutes = 60))
+            check(defaults.shifts.map { it.workedMinutes } == listOf(240L, 180L))
+            checkWarning(defaults, "UNKNOWN_OR_AMBIGUOUS_CODE")
+            val overridden = preset.toSourceConfig(
+                "workplace", "synthetic-person", "Pessoa Exemplo",
+                unpaidBreakByCode = mapOf("M" to 15),
+                confirmedTimesByCode = mapOf("M" to ConfirmedTimes(LocalTime.of(8, 30), LocalTime.of(13, 30))),
+            )
+            val shifts = parse(sheet, overridden).shifts
+            check(shifts.map { it.workedMinutes } == listOf(285L, 180L))
+            check(shifts.first().startLocalDateTime.toLocalTime() == LocalTime.of(8, 30))
+        }
+    }
+    test("XLSX uses the workplace pause only when a code has no explicit pause") {
+        val config = explicit.copy(unpaidBreakByCode = emptyMap(), defaultUnpaidBreakMinutes = 30)
+        check(parse(base(), config).shifts.single().workedMinutes == 240L)
+        check(parse(base(), config.copy(unpaidBreakByCode = mapOf("A" to 0))).shifts.single().workedMinutes == 270L)
+        check(runCatching { parse(base(), config.copy(defaultUnpaidBreakMinutes = -1)) }.exceptionOrNull() is IllegalArgumentException)
+    }
+    test("person label discovery filters workbook metadata and deduplicates visible rows in file order") {
+        val file = fixture(dir, listOf(
+            FakeSheet(cells = linkedMapOf(
+                "A1" to "Enfermeiros", "A2" to "UCSP Norte", "A3" to "Maio 2032",
+                "A4" to "Pessoa Fórmula", "A5" to "54321", "A6" to "  Éxemplo\u00a0  Sintético  ",
+                "A7" to "Observação sem horário", "A8" to "Horário alternativo", "A9" to "A partir das 12h",
+                "A10" to "Legenda da folha", "A11" to "Turno", "B11" to "Pessoa Outra Coluna",
+            ), formulas = setOf("A4")),
+            FakeSheet("Oculta", mapOf("A1" to "Pessoa Oculta"), hidden = true),
+            FakeSheet("Junho 2032", linkedMapOf(
+                "A1" to "EXEMPLO SINTETICO", "A2" to "Pessoa Modelo", "A3" to "ÉXEMPLO  SINTÉTICO",
+            )),
+        ))
+        check(listPersonLabels(file) == listOf("Éxemplo Sintético", "EXEMPLO SINTETICO", "Pessoa Modelo"))
+        val unsupported = Files.createTempFile(dir, "synthetic-labels-", ".bin")
+        Files.writeString(unsupported, "not a workbook")
+        check(listPersonLabels(unsupported).isEmpty())
+        Files.writeString(unsupported, "%PDF-1.4")
+        check(listPersonLabels(unsupported).isEmpty())
+        check(listPersonLabels(unsupported.resolveSibling("missing-labels.xlsx")).isEmpty())
+    }
     test("exact name, spaces, case, blank cells and similar person") {
         val r = parse(base(shifts=mapOf("H4" to "A", "I5" to "B")))
         check(r.shifts.size == 1 && r.matchedRows == 1)
@@ -104,6 +153,16 @@ fun main(args: Array<String>) {
         check(original.shifts.sumOf { it.workedMinutes!! } == 540L)
         check(original.shifts.all { it.sourceEvidence.single().timeBasis == TimeBasis.SOURCE_LEGEND })
         check(parse(base(shifts=mapOf("H4" to "X")),corrected.copy(confirmedTimesByCode=mapOf("X" to corrected.confirmedTimesByCode.getValue("A")))).shifts.isEmpty())
+    }
+    test("confirmed times equal to the sheet legend retain the original evidence") {
+        val sheet = base()
+        val matching = explicit.copy(confirmedTimesByCode = mapOf(
+            "A" to ConfirmedTimes(LocalTime.of(8, 15), LocalTime.of(12, 45)),
+        ))
+        val result = parse(sheet, matching)
+        check(result.shifts.single().sourceEvidence.single().timeBasis == TimeBasis.SOURCE_LEGEND)
+        check(result.shifts.single().sourceEvidence == parse(sheet).shifts.single().sourceEvidence)
+        check(result.warnings.none { it.code == "CONFIRMED_TIME_OVERRIDE" })
     }
     test("unknown codes, partial combinations, repeated codes and overlaps") {
         for (v in listOf("X", "A/X", "A/A")) {

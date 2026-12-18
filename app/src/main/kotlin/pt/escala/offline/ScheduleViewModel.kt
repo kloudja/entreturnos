@@ -15,6 +15,8 @@ import escala.Shift
 data class ScreenState(val loading: Boolean = true, val settings: Settings = Settings(), val snapshot: Snapshot? = null, val error: String? = null, val lastReadAt: Long? = null, val refreshing: Boolean = false,
     val syncFeedback: String? = null, val syncFinishedAt: Long = 0L, val saveFailures: Int = 0, val hasOnlineSources: Boolean = false,
     val needsSources: Boolean = false, val sourceLinks: List<String> = emptyList(), val savingSources: Boolean = false, val sourcesSaved: Int = 0)
+internal data class WorkplaceDraft(val link: String, val exactName: String, val preference: PlacePreference)
+
 class ScheduleViewModel @JvmOverloads constructor(app: Application,
     private val repository: LocalRepository = LocalRepository(app),
     private val prefs: Preferences = Preferences(app)) : AndroidViewModel(app) {
@@ -26,6 +28,7 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
     private var syncJob: Job? = null
     private var syncing = false
     private var opened = false
+    private var refreshAfterSave: Int? = null
     init {
         viewModelScope.launch {
             var loadedRevision: Pair<Int, Int>? = null
@@ -38,8 +41,10 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
                 val prevSlots = previous.settings.placeSlots()
                 val samePlaces = slots == prevSlots && slots.all {
                     val id = "source-$it"
-                    settings.enabled(id) == previous.settings.enabled(id) &&
-                        settings.place(id).presetId == previous.settings.place(id).presetId
+                    val place = settings.place(id)
+                    val previousPlace = previous.settings.place(id)
+                    place.enabled == previousPlace.enabled && place.presetId == previousPlace.presetId &&
+                        place.unpaidBreakMinutes == previousPlace.unpaidBreakMinutes
                 }
                 val sameSources = samePlaces && settings.scenario == previous.settings.scenario &&
                     slots.all { settings.nameForSlot(it) == previous.settings.nameForSlot(it) }
@@ -69,7 +74,7 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
                             error = when {
                                 unreadable -> "Não conseguimos ler a sua escala. Os dados guardados não foram alterados."
                                 missingCopy && snapshot.sources.any { source -> source.fetchError != null } ->
-                                    "Ainda não há uma cópia da escala. Verifique a ligação e os links em Escalas consultadas."
+                                    "Ainda não há uma cópia da escala. Verifique a ligação e consulte as definições do local."
                                 else -> null
                             },
                             lastReadAt = if (unreadable || missingCopy) previous.lastReadAt.takeIf { canRetain } else System.currentTimeMillis(),
@@ -84,7 +89,13 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
                 catch (_: Exception) {
                     _state.update { it.copy(loading = false, error = "Não conseguimos abrir a sua escala. Os dados guardados não foram alterados.") }
                 }
-                if (!opened && !settings.synthetic && settings.scenario != DemoScenario.READ_ERROR && _state.value.hasOnlineSources) { opened = true; refresh() }
+                if (!_state.value.savingSources && configuration >= (refreshAfterSave ?: 0) &&
+                    !opened && !settings.synthetic && settings.scenario != DemoScenario.READ_ERROR && _state.value.hasOnlineSources
+                ) {
+                    refreshAfterSave = null
+                    opened = true
+                    refresh()
+                }
             }
         }.invokeOnCompletion { error -> if (error != null && error !is CancellationException) _state.value = ScreenState(false, error = "Não conseguimos abrir as suas definições.") }
     }
@@ -92,9 +103,70 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
     fun setAppearance(value: AppAppearance) = viewModelScope.launch { save { prefs.setAppearance(value) } }
     fun rates(a: Long, b: Long) = viewModelScope.launch { save { prefs.rates(a, b) } }
     fun place(id: Int, value: PlacePreference) = viewModelScope.launch { save { prefs.place(id, value) } }
-    fun addPlace(displayName: String = "", presetId: String? = null) = viewModelScope.launch { save { prefs.addPlace(displayName, presetId) } }
     fun price(id: Int?, cents: Long, from: LocalDate?, inherit: Boolean) = viewModelScope.launch { save { prefs.price(id, cents, from, inherit) } }
     fun editShift(shift: Shift, edit: ShiftEdit) = viewModelScope.launch { val settings = _state.value.settings; save { prefs.shiftEdit(shift, settings, edit) } }
+
+    internal suspend fun personLabelsForSlot(slot: Int): List<String> = repository.personLabels(slot)
+
+    internal fun saveWorkplace(slot: Int?, draft: WorkplaceDraft, triggerRefresh: Boolean = true) {
+        val state = _state.value
+        val targetSlot = slot ?: nextWorkplaceSlot(state.settings, state.sourceLinks) ?: return
+        saveWorkplaceChange {
+            validatePlace(draft.preference.copy(exactName = draft.exactName.trim()))
+            updateWorkplaceConfiguration(
+                updateSource = { repository.saveWorkplaceSlot(targetSlot, draft) },
+                updatePreferences = { prefs.saveWorkplace(targetSlot, draft.preference, draft.exactName) },
+            )
+            if (draft.link.isNotBlank()) {
+                opened = !triggerRefresh
+                refreshAfterSave = if (triggerRefresh) sourceRevision.value + 1 else null
+            }
+        }
+    }
+
+    internal fun removeWorkplace(slot: Int) = saveWorkplaceChange {
+        updateWorkplaceConfiguration(
+            updateSource = { repository.clearWorkplaceSlot(slot) },
+            updatePreferences = { prefs.removePlace(slot) },
+        )
+    }
+
+    private suspend fun updateWorkplaceConfiguration(
+        updateSource: suspend () -> Unit,
+        updatePreferences: suspend () -> Unit,
+    ) {
+        val previousConfig = repository.backupConfig()
+        updateSource()
+        try {
+            updatePreferences()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runCatching { repository.restoreConfig(previousConfig) }
+                .onFailure { e.addSuppressed(it) }
+            throw e
+        }
+    }
+
+    private fun saveWorkplaceChange(change: suspend () -> Unit) {
+        if (_state.value.savingSources || _state.value.loading) return
+        _state.update { it.copy(savingSources = true) }
+        viewModelScope.launch {
+            try {
+                syncJob?.cancelAndJoin()
+                change()
+                _state.update {
+                    it.copy(
+                        loading = true, snapshot = null, lastReadAt = null,
+                        sourcesSaved = it.sourcesSaved + 1, syncFeedback = null, syncFinishedAt = 0L,
+                    )
+                }
+                sourceRevision.update { it + 1 }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { _state.update { it.copy(saveFailures = it.saveFailures + 1) } }
+            finally { _state.update { it.copy(savingSources = false) } }
+        }
+    }
 
     internal fun configureSources(sources: List<ScheduleSourceInput>) {
         if (_state.value.savingSources || !validScheduleSources(sources)) return
@@ -114,7 +186,7 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
     }
 
     fun refresh() {
-        if (syncing) return
+        if (syncing || _state.value.savingSources) return
         val settings = _state.value.settings
         if (settings.synthetic || settings.scenario == DemoScenario.READ_ERROR) {
             _state.value = _state.value.copy(syncFeedback = "Dados de teste relidos", syncFinishedAt = System.currentTimeMillis()); retry.value++; return

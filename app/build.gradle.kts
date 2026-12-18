@@ -3,7 +3,7 @@ android {
     namespace = "pt.escala.offline"
     compileSdk = 36
     defaultConfig {
-        applicationId = "pt.escala.offline"; minSdk = 26; targetSdk = 36; versionCode = 20; versionName = "0.5.12"
+        applicationId = "pt.escala.offline"; minSdk = 26; targetSdk = 36; versionCode = 21; versionName = "0.5.13"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     testBuildType = if (providers.gradleProperty("personalDeviceTests").orNull == "true") "personal" else "debug"

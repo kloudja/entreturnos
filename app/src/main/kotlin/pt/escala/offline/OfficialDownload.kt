@@ -82,7 +82,29 @@ class HttpsOfficialDownloader(
                             break
                         }
                         if (code != 200) throw FetchFailure("http$code")
-                        if (connection.contentType.orEmpty().contains("text/html", true)) throw FetchFailure("invalid")
+                        if (connection.contentType.orEmpty().contains("text/html", true)) {
+                            val bytes = ByteArray(512 * 1024)
+                            var count = 0
+                            connection.inputStream.use { input ->
+                                while (count < bytes.size) {
+                                    connection.readTimeout = remaining()
+                                    val read = input.read(bytes, count, bytes.size - count)
+                                    if (read < 0) break
+                                    count += read
+                                }
+                            }
+                            remaining()
+                            if (count == 0) throw FetchFailure("invalid")
+                            val html = bytes.decodeToString(endIndex = count)
+                            fun contains(fragment: String) = html.contains(fragment, ignoreCase = true)
+                            throw FetchFailure(when {
+                                contains("This link has been removed") || contains("access to this document has been removed") -> "linkRemoved"
+                                contains("login.microsoftonline") || contains("Sign in to your account") ||
+                                    (contains("Sign in") && contains("<form")) || contains("Federated") ||
+                                    contains("type=\"password\"") -> "signin"
+                                else -> "html"
+                            })
+                        }
                         val length = connection.getHeaderFieldLong("Content-Length", -1)
                         if (length > maxBytes) throw FetchFailure("size")
                         var count = 0L
@@ -114,6 +136,8 @@ fun fetchMessage(reason: String?, hasCopy: Boolean): String? = when (reason) {
     null -> null
     "http401", "http403" -> "O acesso a esta escala foi recusado."
     "http404" -> "A escala já não está disponível neste endereço."
+    "linkRemoved" -> "O SharePoint indica que este link foi removido ou deixou de estar partilhado. Peça um novo link «Qualquer pessoa com a ligação pode ver» e substitua-o nas definições do local."
+    "signin", "html" -> "O link abre uma página do SharePoint em vez do ficheiro (pode exigir início de sessão). No browser pode funcionar porque tem sessão iniciada. Use um link «Qualquer pessoa com a ligação»."
     "timeout" -> "A ligação demorou demasiado. Pode tentar novamente."
     "invalid", "invalid304", "size" -> "O ficheiro recebido não pôde ser lido."
     "cancelled", "interrupted" -> "A obtenção foi interrompida."
