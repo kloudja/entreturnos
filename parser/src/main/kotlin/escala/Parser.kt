@@ -10,6 +10,9 @@ import java.util.Locale
 fun normalizeName(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFC)
     .replace(Regex("[\\s\\p{Z}]+"), " ").trim().lowercase(Locale.ROOT)
 
+internal fun foldAccents(value: String): String = Normalizer.normalize(normalizeName(value), Normalizer.Form.NFD)
+    .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+
 data class SourceConfig(
     val sourceId: String,
     val personKey: String,
@@ -19,12 +22,33 @@ data class SourceConfig(
     /** Explicit source policy only. Missing value means unknown, never an assumed zero. */
     val unpaidBreakByCode: Map<String, Int> = emptyMap(),
     /** Explicit human correction. Original legend coordinates are retained in evidence. */
-    val confirmedTimesByCode: Map<String, ConfirmedTimes> = emptyMap()
+    val confirmedTimesByCode: Map<String, ConfirmedTimes> = emptyMap(),
+    /** Optional workplace-scoped aliases (exact NFC-normalized match). */
+    val aliases: List<String> = emptyList(),
+    /** Optional employee/mecanográfico ID for unambiguous matching (e.g. SISQUAL PDFs). */
+    val employeeId: String? = null,
+    /** Optional multi-character institution/unit dictionary. Empty preserves strict legacy in-sheet legend rules. */
+    val dictionary: CodeDictionary = CodeDictionary(),
+    /** When true (legacy default), every working code must exist in an in-sheet legend. */
+    val requireInSheetLegend: Boolean = true,
+    /** When true, clock notes on another colleague's row do not quarantine this person's sheet. */
+    val scopeTimeNotesToPersonRow: Boolean = false,
+    /** When true, captures sub-unit header labels (e.g. UCSP blocks) in shift evidence and identity. */
+    val trackSubUnitBlocks: Boolean = false,
+    /** When true, permits date headers spanning multiple months/years. */
+    val allowMultiMonthHeader: Boolean = false,
 )
 data class ConfirmedTimes(val start: LocalTime, val end: LocalTime)
-enum class TimeBasis { SOURCE_LEGEND, USER_CONFIRMED }
-data class Evidence(val sheet: Int, val cell: String, val header: String, val legend: String,
-    val timeBasis: TimeBasis = TimeBasis.SOURCE_LEGEND)
+enum class TimeBasis { SOURCE_LEGEND, USER_CONFIRMED, PRESET_DICTIONARY }
+data class Evidence(
+    val sheet: Int,
+    val cell: String,
+    val header: String,
+    val legend: String,
+    val timeBasis: TimeBasis = TimeBasis.SOURCE_LEGEND,
+    val subUnit: String? = null,
+    val modifiers: List<String> = emptyList(),
+)
 data class ParseWarning(val sourceId: String, val sheet: Int?, val cell: String?, val code: String,
     val personKey: String? = null, val month: YearMonth? = null, val localDate: LocalDate? = null)
 data class Shift(
@@ -36,12 +60,16 @@ data class Shift(
 data class ParseResult(val shifts: List<Shift>, val warnings: List<ParseWarning>, val matchedRows: Int, val inspectedSheets: Int)
 data class Aggregation(val shifts: List<Shift>, val warnings: List<ParseWarning>)
 
-private val months = listOf("janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro")
+internal val ptMonths = listOf("janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro")
+internal val ptMonthAbbrevs = mapOf(
+    "jan" to 1, "fev" to 2, "mar" to 3, "abr" to 4, "mai" to 5, "jun" to 6,
+    "jul" to 7, "ago" to 8, "set" to 9, "out" to 10, "nov" to 11, "dez" to 12,
+)
 private fun month(value: String): YearMonth? {
     val text = normalizeName(value)
-    val pt = Regex("^(${months.joinToString("|")})\\s+(\\d{4})$").matchEntire(text)
+    val pt = Regex("^(${ptMonths.joinToString("|")})\\s+(\\d{4})$").matchEntire(text)
     return runCatching {
-        if (pt != null) YearMonth.of(pt.groupValues[2].toInt(), months.indexOf(pt.groupValues[1]) + 1)
+        if (pt != null) YearMonth.of(pt.groupValues[2].toInt(), ptMonths.indexOf(pt.groupValues[1]) + 1)
         else {
             val m = Regex("^(\\d{1,2})[/.-](\\d{4})$").matchEntire(text) ?: return null
             YearMonth.of(m.groupValues[2].toInt(), m.groupValues[1].toInt())
@@ -53,24 +81,57 @@ private fun textDate(text: String): LocalDate? = listOf("d/M/uuuu", "d-M-uuuu", 
 }
 private data class Legend(val start: LocalTime, val end: LocalTime, val ref: String)
 private val clock = "(\\d{1,2})[:hH](\\d{2})?"
-private val legendPattern = Regex("^\\s*([A-Z])\\s*[-:–]\\s*$clock\\s*(?:às|as|[-–])\\s*$clock\\s*$", RegexOption.IGNORE_CASE)
-private fun legend(cell: Cell): Pair<String, Legend>? {
-    val m = legendPattern.matchEntire(cell.text.replace('\u00a0', ' ')) ?: return null
+private val singleLetterLegendPattern = Regex("^\\s*([A-Z])\\s*[-:–]\\s*$clock\\s*(?:às|as|[-–])\\s*$clock\\s*$", RegexOption.IGNORE_CASE)
+private val multiCodeLegendPattern = Regex("^\\s*([A-Za-z][A-Za-z0-9*]{0,15})\\s*[-:–]\\s*$clock\\s*(?:às|as|[-–])\\s*$clock\\s*$", RegexOption.IGNORE_CASE)
+private fun legend(cell: Cell, allowMultiChar: Boolean): Pair<String, Legend>? {
+    val cleaned = cell.text.replace('\u00a0', ' ')
+    val pattern = if (allowMultiChar) multiCodeLegendPattern else singleLetterLegendPattern
+    val m = pattern.matchEntire(cleaned) ?: return null
     return runCatching {
-        m.groupValues[1].uppercase(Locale.ROOT) to Legend(
+        CodeDictionary.normalizeCodeExact(m.groupValues[1]).uppercase(Locale.ROOT) to Legend(
             LocalTime.of(m.groupValues[2].toInt(), m.groupValues[3].ifEmpty { "0" }.toInt()),
             LocalTime.of(m.groupValues[4].toInt(), m.groupValues[5].ifEmpty { "0" }.toInt()), cell.ref)
     }.getOrNull()
 }
-private fun hash(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-private val zone = ZoneId.of("Europe/Lisbon")
+internal fun sha256Hex(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+internal val lisbonZone: ZoneId = ZoneId.of("Europe/Lisbon")
+private val validConfigCodeRegex = Regex("[^\\s/\\u0000]{1,24}")
+private val clockNoteRegex = Regex("\\d{1,2}[:hH]")
+
+private fun isCategoryHeaderLabel(text: String): Boolean {
+    val low = normalizeName(text)
+    return low.startsWith("enferm") || low.startsWith("auxiliar") || low.startsWith("médic") ||
+        low.startsWith("medic") || low.startsWith("assist") || low.startsWith("técnic") ||
+        low.startsWith("tecnic") || low == "profissionais" || low == "total" || low == "totais"
+}
+
+private fun isSubUnitHeaderLabel(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty() || isCategoryHeaderLabel(trimmed)) return false
+    val low = normalizeName(trimmed)
+    return low.startsWith("ucsp") || low.startsWith("usf") || low.startsWith("ucc") ||
+        low.startsWith("usp") || low.startsWith("cac") || low.startsWith("equipa") ||
+        low.startsWith("serviço") || low.startsWith("servico") || low.startsWith("unidade") ||
+        low.startsWith("pólo") || low.startsWith("polo") || low.startsWith("ala ")
+}
 
 class ScheduleParser {
     fun parse(path: Path, config: SourceConfig): ParseResult {
         require(config.sourceId.isNotBlank() && config.personKey.isNotBlank() && normalizeName(config.exactName).isNotEmpty())
         require('\u0000' !in config.sourceId && '\u0000' !in config.personKey)
-        require(config.unpaidBreakByCode.all { Regex("[A-Z]").matches(it.key) && it.value >= 0 })
-        require(config.confirmedTimesByCode.all { Regex("[A-Z]").matches(it.key) && it.value.start != it.value.end })
+        val allowMultiChar = !config.dictionary.isEmpty || !config.requireInSheetLegend
+        require(config.unpaidBreakByCode.all {
+            (if (allowMultiChar) validConfigCodeRegex.matches(it.key) else Regex("[A-Z]").matches(it.key)) && it.value >= 0
+        })
+        require(config.confirmedTimesByCode.all {
+            (if (allowMultiChar) validConfigCodeRegex.matches(it.key) else Regex("[A-Z]").matches(it.key)) && it.value.start != it.value.end
+        })
+        val acceptedNames = buildSet {
+            add(normalizeName(config.exactName))
+            config.aliases.map(::normalizeName).filter { it.isNotEmpty() }.forEach(::add)
+        }
+        val acceptedFolded = acceptedNames.map(::foldAccents).toSet()
+
         val warnings = mutableListOf<ParseWarning>()
         val book = try { Xlsx.read(path) } catch (_: Exception) {
             return ParseResult(emptyList(), listOf(ParseWarning(config.sourceId, null, null, "UNREADABLE_XLSX", config.personKey)), 0, 0)
@@ -87,15 +148,27 @@ class ScheduleParser {
             if (sheet.hidden && !config.includeHidden) { w(null, "HIDDEN_SHEET_SKIPPED"); continue }
             inspected++
             if (sheet.hidden) w(null, "HIDDEN_SHEET_INCLUDED")
-            val people = sheet.cells.filter { column(it.ref) == 1 && !it.formula && normalizeName(it.text) == normalizeName(config.exactName) }
+            val people = sheet.cells.filter { column(it.ref) == 1 && !it.formula && normalizeName(it.text) in acceptedNames }
             matches += people.size
             val metadata = sheet.cells.filter { column(it.ref) == 1 && row(it.ref) <= 2 }
             val candidates = listOfNotNull(month(sheet.name)) + metadata.mapNotNull { if (it.formula) null else month(it.text) }
-            if (candidates.distinct().size != 1) { w(null, "MONTH_MISSING_OR_CONFLICT", people.isNotEmpty()); continue }
-            val ym = candidates.first()
+            if (!config.allowMultiMonthHeader && candidates.distinct().size != 1) {
+                w(null, "MONTH_MISSING_OR_CONFLICT", people.isNotEmpty()); continue
+            }
+            val ym = candidates.distinct().singleOrNull()
             sheetMonth = ym
-            if (people.isEmpty()) w(null, "PERSON_NOT_FOUND_IN_SHEET", true)
-            val legendCells = sheet.cells.mapNotNull { c -> legend(c)?.let { Triple(c, it.first, it.second) } }
+            if (people.isEmpty()) {
+                w(null, "PERSON_NOT_FOUND_IN_SHEET", true)
+                if (config.aliases.isNotEmpty() || !config.dictionary.isEmpty || config.scopeTimeNotesToPersonRow) {
+                    val accentCandidate = sheet.cells.any {
+                        column(it.ref) == 1 && !it.formula && it.text.isNotBlank() &&
+                            !isCategoryHeaderLabel(it.text) && !isSubUnitHeaderLabel(it.text) &&
+                            foldAccents(it.text) in acceptedFolded
+                    }
+                    if (accentCandidate) w(null, "POSSIBLE_ACCENT_OR_ALIAS_MATCH", true)
+                }
+            }
+            val legendCells = sheet.cells.mapNotNull { c -> legend(c, allowMultiChar)?.let { Triple(c, it.first, it.second) } }
             val legends = legendCells.groupBy { it.second }
             val blocked = mutableSetOf<String>()
             legends.forEach { (code, entries) ->
@@ -103,16 +176,55 @@ class ScheduleParser {
                     blocked += code; w(entries.first().first.ref, "AMBIGUOUS_LEGEND")
                 }
             }
-            // Unstructured clock notes may override an interval for one day/person. Never silently ignore them.
-            val unparsedTimes = sheet.cells.filter { c -> !c.formula && Regex("\\d{1,2}[:hH]").containsMatchIn(c.text) && legendCells.none { it.first.ref == c.ref } }
-            if (unparsedTimes.isNotEmpty()) {
-                unparsedTimes.forEach { w(it.ref, "UNSTRUCTURED_TIME_NOTE", people.isNotEmpty()) }
-                continue
+            val matchedPersonRows = people.map { row(it.ref) }.toSet()
+            val quarantinedPersonRows = mutableSetOf<Int>()
+            val quarantinedCommentCells = mutableSetOf<String>()
+            // Collect non-legend clock notes. Legacy mode quarantines the whole sheet; scoped mode suspends only affected rows/cells.
+            val unparsedTimes = sheet.cells.filter { c ->
+                !c.formula && clockNoteRegex.containsMatchIn(c.text) && legendCells.none { it.first.ref == c.ref }
             }
+            if (!config.scopeTimeNotesToPersonRow) {
+                if (unparsedTimes.isNotEmpty()) {
+                    unparsedTimes.forEach { w(it.ref, "UNSTRUCTURED_TIME_NOTE", people.isNotEmpty()) }
+                    continue
+                }
+            } else {
+                val colARows = sheet.cells.filter { column(it.ref) == 1 && !it.formula && it.text.isNotBlank() }
+                    .associate { row(it.ref) to it.text.trim() }
+                var sheetLevelUnparsed = false
+                for (noteCell in unparsedTimes) {
+                    val r = row(noteCell.ref)
+                    if (r in matchedPersonRows) {
+                        w(noteCell.ref, "UNSTRUCTURED_TIME_NOTE", true)
+                        // A free-text clock note on the person's own row may override any day in that row: suspend the row.
+                        quarantinedPersonRows += r
+                    } else {
+                        val rowLabel = colARows[r]
+                        val belongsToOtherPerson = rowLabel != null && !isCategoryHeaderLabel(rowLabel) && !isSubUnitHeaderLabel(rowLabel)
+                        if (belongsToOtherPerson) {
+                            w(noteCell.ref, "UNSTRUCTURED_TIME_NOTE", false)
+                        } else {
+                            w(noteCell.ref, "UNSTRUCTURED_TIME_NOTE", people.isNotEmpty())
+                            sheetLevelUnparsed = true
+                        }
+                    }
+                }
+                // Check threaded comments on matched person rows for clock-time adjustments and suspend those cells.
+                for ((ref, texts) in sheet.comments) {
+                    if (texts.any { clockNoteRegex.containsMatchIn(it) }) {
+                        val isOwn = row(ref) in matchedPersonRows
+                        w(ref, "UNSTRUCTURED_TIME_NOTE", isOwn)
+                        if (isOwn) quarantinedCommentCells += ref
+                    }
+                }
+                if (sheetLevelUnparsed) continue
+            }
+
             fun headerDate(c: Cell): LocalDate? {
                 if (c.formula) return null
                 if (c.numeric && c.dateStyle) return excelDate(c.text, book.date1904)
                 textDate(c.text)?.let { return it }
+                if (ym == null) return null
                 val day = c.text.toIntOrNull() ?: return null
                 return if (day in 1..ym.lengthOfMonth()) ym.atDay(day) else null
             }
@@ -120,71 +232,151 @@ class ScheduleParser {
                 Regex("\\d{1,4}[/.-]\\d{1,2}[/.-]\\d{1,4}").matches(c.text.trim()))
             // Detect repeated day rows per block; column A is the observed person-label column, never a day.
             val headers = sheet.cells.groupBy { row(it.ref) }.filterValues { cells ->
-                val days = cells.filter { column(it.ref) > 1 && dayLike(it) }.mapNotNull { headerDate(it)?.dayOfMonth }
-                days.distinct().size >= 3 && listOf(1, 2, 3).all { it in days }
+                val resolvedDates = cells.filter { column(it.ref) > 1 && dayLike(it) }.mapNotNull { headerDate(it) }
+                if (config.allowMultiMonthHeader && ym == null) {
+                    resolvedDates.distinct().size >= 3
+                } else {
+                    val days = resolvedDates.map { it.dayOfMonth }
+                    days.distinct().size >= 3 && listOf(1, 2, 3).all { it in days }
+                }
             }.toSortedMap()
             if (headers.isEmpty()) { w(null, "DAY_HEADER_MISSING", people.isNotEmpty()); continue }
+
+            // Map each header row to its active sub-unit header (e.g. UCSP Mealhada / Caneças / Urmeira) if enabled.
+            val subUnitByHeaderRow: Map<Int, String?> = if (!config.trackSubUnitBlocks) emptyMap() else {
+                val colAByRow = sheet.cells.filter { column(it.ref) == 1 && !it.formula && it.text.isNotBlank() }
+                    .associate { row(it.ref) to it.text.trim() }
+                var activeSubUnit: String? = null
+                val mapped = mutableMapOf<Int, String?>()
+                val sortedAllRows = (colAByRow.keys + headers.keys).toSortedSet()
+                for (r in sortedAllRows) {
+                    colAByRow[r]?.let { txt ->
+                        if (isSubUnitHeaderLabel(txt)) activeSubUnit = txt
+                    }
+                    if (r in headers) mapped[r] = activeSubUnit
+                }
+                mapped
+            }
+
             val datesByRow = headers.mapValues { (_, cells) ->
                 cells.firstOrNull { column(it.ref) == 1 && it.numeric && it.text.isNotBlank() }?.let { w(it.ref, "NUMERIC_PERSON_COLUMN_HEADER") }
                 val valid = mutableMapOf<Int, Pair<LocalDate, String>>()
                 cells.filter { column(it.ref) > 1 && dayLike(it) }.forEach { c ->
                     val date = headerDate(c)
-                    if (date == null || YearMonth.from(date) != ym) w(c.ref, "INVALID_DAY")
+                    if (date == null || (ym != null && !config.allowMultiMonthHeader && YearMonth.from(date) != ym)) w(c.ref, "INVALID_DAY")
                     else if (sheet.merged(c.ref)) w(c.ref, "MERGED_DAY_HEADER")
                     else valid[column(c.ref)] = date to c.ref
                 }
                 val duplicates = valid.values.groupBy { it.first }.filterValues { it.size > 1 }.keys
                 valid.filterValues { it.first in duplicates }.values.forEach { w(it.second, "DUPLICATE_DAY") }
                 valid.entries.removeIf { it.value.first in duplicates }
-                val absent = (1..ym.lengthOfMonth()).any { day -> valid.values.none { it.first.dayOfMonth == day } }
-                if (absent) w(cells.first().ref, "MISSING_DAYS")
+                if (ym != null) {
+                    val absent = (1..ym.lengthOfMonth()).any { day -> valid.values.none { it.first.dayOfMonth == day } }
+                    if (absent) w(cells.first().ref, "MISSING_DAYS")
+                }
                 val dayColumns = cells.filter { column(it.ref) > 1 && dayLike(it) }.map { column(it.ref) }
                 if (dayColumns.isNotEmpty() && (dayColumns.min()..dayColumns.max()).any { it !in dayColumns }) w(cells.first().ref, "HEADER_COLUMN_GAP")
                 valid
             }
             if (people.isEmpty()) continue
+            val normalizedBreaks = config.unpaidBreakByCode.entries.associate { CodeDictionary.normalizeCodeFolded(it.key) to it.value }
+            val normalizedConfirmed = config.confirmedTimesByCode.entries.associate { CodeDictionary.normalizeCodeFolded(it.key) to it.value }
+
+            val peopleByHeader = people.groupBy { headers.keys.lastOrNull { h -> h < row(it.ref) } }
+            val ambiguousHeaders = peopleByHeader.filter { (h, rowsInBlock) -> h != null && rowsInBlock.size > 1 }.keys
+
             for (person in people) {
                 fun pw(cell: String?, code: String, date: LocalDate? = null) = w(cell, code, true, date)
                 if (sheet.merged(person.ref)) { pw(person.ref, "MERGED_PERSON"); continue }
                 val headerRow = headers.keys.lastOrNull { it < row(person.ref) }
                 if (headerRow == null) { pw(person.ref, "PERSON_WITHOUT_HEADER"); continue }
+                if (headerRow in ambiguousHeaders) { pw(person.ref, "AMBIGUOUS_PERSON_MATCH"); continue }
+                if (row(person.ref) in quarantinedPersonRows) continue
                 val dates = datesByRow.getValue(headerRow)
+                val subUnit = subUnitByHeaderRow[headerRow]
                 for (cell in sheet.cells.filter { row(it.ref) == row(person.ref) && column(it.ref) > 1 && it.text.isNotBlank() }) {
+                    if (cell.ref in quarantinedCommentCells) continue
                     val dateHeader = dates[column(cell.ref)]
                     if (dateHeader == null) {
-                        if (!cell.formula && Regex("[A-Za-z](?:/[A-Za-z])*").matches(cell.text.trim())) pw(cell.ref, "CODE_WITHOUT_VALID_DAY")
+                        val codePattern = if (allowMultiChar) Regex("[A-Za-z][A-Za-z0-9*]*(?:/[A-Za-z][A-Za-z0-9*]*)*") else Regex("[A-Za-z](?:/[A-Za-z])*")
+                        if (!cell.formula && codePattern.matches(cell.text.trim())) pw(cell.ref, "CODE_WITHOUT_VALID_DAY")
                         continue
                     }
                     if (cell.formula || sheet.merged(cell.ref)) { pw(cell.ref, "FORMULA_OR_MERGED_SHIFT", dateHeader.first); continue }
-                    val codes = cell.text.trim().uppercase(Locale.ROOT).split('/')
+                    val rawTrimmed = CodeDictionary.normalizeCodeExact(cell.text)
+                    // Explicitly non-working / absence codes (e.g. FE, LM, Dç, LC, FA, D, F, Lf) produce no shift and no error.
+                    val wholeDictDef = config.dictionary.resolve(rawTrimmed)
+                    if (wholeDictDef?.kind == CodeKind.NON_WORKING) continue
+
+                    val codes = rawTrimmed.split('/').map { it.trim() }
                     if (codes.size > 1 && !config.allowCombinedCodes) { pw(cell.ref, "COMBINED_CODE_UNCONFIRMED", dateHeader.first); continue }
-                    if (codes.distinct().size != codes.size || codes.any { !Regex("[A-Z]").matches(it) || it !in legends || it in blocked }) {
+                    val foldedCodes = codes.map { CodeDictionary.normalizeCodeFolded(it) }
+                    if (foldedCodes.distinct().size != foldedCodes.size || codes.any { it.isEmpty() }) {
                         pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); continue
                     }
                     val pending = mutableListOf<Shift>()
                     var invalid = false
-                    for (code in codes) {
-                        val l = legends.getValue(code).first().third
-                        val confirmed = config.confirmedTimesByCode[code]
-                        val times = confirmed ?: ConfirmedTimes(l.start, l.end)
-                        if (confirmed != null && (l.start != confirmed.start || l.end != confirmed.end)) pw(cell.ref, "CONFIRMED_TIME_OVERRIDE", dateHeader.first)
+                    for (rawCode in codes) {
+                        val upperCode = rawCode.uppercase(Locale.ROOT)
+                        val foldedCode = CodeDictionary.normalizeCodeFolded(rawCode)
+                        val dictDef = config.dictionary.resolve(rawCode)
+                        if (dictDef?.kind == CodeKind.NON_WORKING) {
+                            pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); invalid = true; continue
+                        }
+                        if (!allowMultiChar && !Regex("[A-Z]").matches(upperCode)) {
+                            pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); invalid = true; continue
+                        }
+                        if (upperCode in blocked) {
+                            pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); invalid = true; continue
+                        }
+                        val sheetLegend = legends[upperCode]?.first()?.third
+                        val confirmed = normalizedConfirmed[foldedCode]
+                        val resolvedTimes: ConfirmedTimes?
+                        val legendRef: String
+                        val basis: TimeBasis
+                        when {
+                            sheetLegend != null -> {
+                                resolvedTimes = confirmed ?: ConfirmedTimes(sheetLegend.start, sheetLegend.end)
+                                if (confirmed != null && (sheetLegend.start != confirmed.start || sheetLegend.end != confirmed.end)) {
+                                    pw(cell.ref, "CONFIRMED_TIME_OVERRIDE", dateHeader.first)
+                                }
+                                legendRef = sheetLegend.ref
+                                basis = if (confirmed == null) TimeBasis.SOURCE_LEGEND else TimeBasis.USER_CONFIRMED
+                            }
+                            !config.requireInSheetLegend && confirmed != null -> {
+                                resolvedTimes = confirmed
+                                legendRef = "USER_CONFIRMED:$upperCode"
+                                basis = TimeBasis.USER_CONFIRMED
+                            }
+                            !config.requireInSheetLegend && dictDef != null && dictDef.hasConfirmedTimes -> {
+                                resolvedTimes = ConfirmedTimes(dictDef.start!!, dictDef.end!!)
+                                legendRef = "PRESET:${dictDef.code}"
+                                basis = TimeBasis.PRESET_DICTIONARY
+                            }
+                            else -> {
+                                pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); invalid = true; continue
+                            }
+                        }
                         val date = dateHeader.first
-                        val start = date.atTime(times.start)
-                        val end = (if (times.end < times.start) date.plusDays(1) else date).atTime(times.end)
-                        if (end <= start || zone.rules.getValidOffsets(start).size != 1 || zone.rules.getValidOffsets(end).size != 1) {
+                        val start = date.atTime(resolvedTimes.start)
+                        val end = (if (resolvedTimes.end < resolvedTimes.start) date.plusDays(1) else date).atTime(resolvedTimes.end)
+                        if (end <= start || lisbonZone.rules.getValidOffsets(start).size != 1 || lisbonZone.rules.getValidOffsets(end).size != 1) {
                             pw(cell.ref, "AMBIGUOUS_LOCAL_TIME", dateHeader.first); invalid = true; continue
                         }
-                        val duration = Duration.between(start.atZone(zone).toInstant(), end.atZone(zone).toInstant()).toMinutes()
-                        val pause = config.unpaidBreakByCode[code]
+                        val duration = Duration.between(start.atZone(lisbonZone).toInstant(), end.atZone(lisbonZone).toInstant()).toMinutes()
+                        val pause = normalizedBreaks[foldedCode] ?: dictDef?.unpaidBreakMinutes
                         if (pause != null && pause >= duration) { pw(cell.ref, "INVALID_BREAK", dateHeader.first); invalid = true; continue }
                         if (pause == null) pw(cell.ref, "BREAK_UNCONFIRMED", dateHeader.first)
-                        val id = hash(listOf(config.sourceId, config.personKey, date.toString(), start.toString(), end.toString()).joinToString("\u0000"))
+                        val idParts = buildList {
+                            add(config.sourceId); add(config.personKey); add(date.toString()); add(start.toString()); add(end.toString())
+                            if (subUnit != null) add(subUnit)
+                        }
+                        val id = sha256Hex(idParts.joinToString("\u0000"))
                         pending += Shift(config.sourceId, config.personKey, date, start, end, duration, pause, pause?.let { duration - it },
                             if (pause == null) "BREAK_UNCONFIRMED" else "EXPLICIT_POLICY",
-                            listOf(Evidence(sheet.ordinal, cell.ref, dateHeader.second, l.ref,
-                                if (confirmed == null) TimeBasis.SOURCE_LEGEND else TimeBasis.USER_CONFIRMED)), id)
+                            listOf(Evidence(sheet.ordinal, cell.ref, dateHeader.second, legendRef, basis, subUnit)), id)
                     }
-                    if (pending.sortedBy { it.startLocalDateTime }.zipWithNext().any { (a, b) -> a.endLocalDateTime > b.startLocalDateTime }) {
+                    if (!invalid && pending.sortedBy { it.startLocalDateTime }.zipWithNext().any { (a, b) -> a.endLocalDateTime > b.startLocalDateTime }) {
                         pw(cell.ref, "OVERLAPPING_COMBINATION", dateHeader.first); invalid = true
                     }
                     if (!invalid) shifts += pending

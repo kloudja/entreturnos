@@ -122,4 +122,32 @@ class JvmOracleParityTest {
         assertEquals(3, trackedCombined.warnings.size)
         assertTrue(trackedCombined.shifts.all { it.stableId.length == 64 })
     }
+
+    @Test
+    fun syntheticLouresXlsbMatchesProductionJvmOracleBitForBit() {
+        val xlsbBytes = SyntheticXlsbFixture.buildLouresSyntheticXlsbBytes()
+        val tempFile = Files.createTempFile("imp01-loures-oracle-", ".xlsb")
+        try {
+            Files.write(tempFile, xlsbBytes)
+            val preset = escala.PresetRegistry.find(escala.PresetRegistry.PRECISE_ULS_LOURES)!!
+            val jvmResult = jvmOracle.parse(tempFile, preset.toSourceConfig("source-3", "person-ana", "Ana Exemplo"))
+            val kmpResult = kmpParser.parseBytes(xlsbBytes, SyntheticXlsbFixture.louresKmpConfig)
+
+            assertEquals("inspectedSheets", jvmResult.inspectedSheets, kmpResult.inspectedSheets)
+            assertEquals("matchedRows", jvmResult.matchedRows, kmpResult.matchedRows)
+            assertEquals("shift count", jvmResult.shifts.size, kmpResult.shifts.size)
+            jvmResult.shifts.zip(kmpResult.shifts).forEachIndexed { idx, (o, k) ->
+                assertEquals("shift[$idx].stableId", o.stableId, k.stableId)
+                assertEquals("shift[$idx].workedMinutes", o.workedMinutes, k.workedMinutes)
+                assertEquals("shift[$idx].subUnit", o.sourceEvidence.single().subUnit, k.sourceEvidence.single().subUnit)
+                assertEquals("shift[$idx].timeBasis", o.sourceEvidence.single().timeBasis.name, k.sourceEvidence.single().timeBasis.name)
+            }
+            assertEquals(
+                jvmResult.warnings.map { listOf(it.code, it.cell, it.personKey) },
+                kmpResult.warnings.map { listOf(it.code, it.cell, it.personKey) },
+            )
+        } finally {
+            Files.deleteIfExists(tempFile)
+        }
+    }
 }

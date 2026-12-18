@@ -21,6 +21,7 @@ internal data class KmpSheet(
     val hidden: Boolean,
     val cells: List<KmpCell>,
     val merges: List<String>,
+    val comments: Map<String, List<String>> = emptyMap(),
 ) {
     fun merged(ref: String): Boolean = merges.any {
         val ends = it.split(':')
@@ -39,6 +40,9 @@ private val FMT_STRIP_REGEX = Regex("\"[^\"]*\"|\\\\.|\\[[^]]*]")
 internal object KmpXlsx {
     fun read(bytes: ByteArray): KmpWorkbook {
         val zip = BoundedZipArchive.open(bytes)
+        if (!zip.contains("xl/workbook.xml") && zip.contains("xl/workbook.bin")) {
+            return KmpXlsb.read(zip)
+        }
         fun xml(name: String): XmlElement = StrictXml.parse(zip.readEntry(name))
 
         val strings = if (zip.contains("xl/sharedStrings.xml")) {

@@ -27,6 +27,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import escala.OperatingCalendarPolicy
+import escala.PresetRegistry
 import escala.Shift
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -83,7 +85,7 @@ internal fun notices(
         .map { notice ->
             if (includeDates && notice.date != null) "${notice.date.format(fullDate)} · ${notice.message}" else notice.message
         }.distinct() +
-        listOfNotNull(if(raw.any { !openDay(it.localDate) }) "Há horários em dias de encerramento. Ficaram fora do resumo; confirme-os com o responsável." else null,
+        listOfNotNull(if(raw.any { !openDay(it.localDate, state.settings.calendarPolicy(it.sourceId)) }) "Há horários em dias de encerramento. Ficaram fora do resumo; confirme-os com o responsável." else null,
             if(all.any { YearMonth.from(it.localDate)==month && (source==null || source==it.sourceId) && resolveEdit(it,state.settings,all).review })
                 "Um turno mudou e as suas anotações precisam de revisão. O valor fica por confirmar até fazer essa ligação." else null)
 }
@@ -174,13 +176,19 @@ internal fun notices(
                         if (shift.endLocalDateTime.toLocalDate() != shift.localDate) " · dia seguinte" else "",
                     style = MaterialTheme.typography.titleMedium
                 )
-                Text(name, style = MaterialTheme.typography.bodyMedium, color = placeColors(shift.sourceId).foreground)
+                val subUnit = shift.sourceEvidence.firstOrNull()?.subUnit
+                val placeText = if (subUnit.isNullOrBlank()) name else "$name · $subUnit"
+                val modifiers = shift.sourceEvidence.flatMap { it.modifiers }.distinct()
+                Text(placeText, style = MaterialTheme.typography.bodyMedium, color = placeColors(shift.sourceId).foreground)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(ScreenSpacing.compact),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                     itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     SemanticBadge(period.label, shiftPeriodColors(period))
+                    modifiers.forEach { mod ->
+                        SemanticBadge(mod, PlaceColors(colors.onSecondaryContainer, colors.secondaryContainer))
+                    }
                     Text(status, style = MaterialTheme.typography.labelMedium, color = statusColor)
                 }
                 Text(shiftMinutes(shift, resolution)?.let(::hours) ?: "Horas por confirmar", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
@@ -335,13 +343,56 @@ internal fun notices(
     var display by rememberSaveable(id) { mutableStateOf(current.name) }; var address by rememberSaveable(id) { mutableStateOf(current.address) }
     var maps by rememberSaveable(id) { mutableStateOf(current.mapsUrl) }; var enabled by rememberSaveable(id) { mutableStateOf(current.enabled) }
     var palette by rememberSaveable(id) { mutableIntStateOf(current.palette) }
+    var presetId by rememberSaveable(id) { mutableStateOf(current.presetId) }
+    var policyName by rememberSaveable(id) { mutableStateOf(current.calendarPolicy.name) }
+    var presetMenuOpen by remember { mutableStateOf(false) }
+    val selectedPolicy = OperatingCalendarPolicy.valueOf(policyName)
     val valid=display.length<=80 && address.length<=300 && maps.length<=2048 && validMapsUrl(maps)
     LazyColumn(Modifier.widthIn(max=ScreenSpacing.maxWidth).fillMaxSize().imePadding().testTag("place-editor"),contentPadding=PaddingValues(ScreenSpacing.gutter),verticalArrangement=Arrangement.spacedBy(ScreenSpacing.content)) {
         item { PageTitle("Definições do local",settings.placeName(key)) }
         item { Row(Modifier.fillMaxWidth().toggleable(enabled,role=Role.Switch,onValueChange={enabled=it}).heightIn(min=ScreenSpacing.touchTarget).testTag("place-enabled"),verticalAlignment=Alignment.CenterVertically) { Switch(enabled,onCheckedChange=null); Text(if(enabled) "Local ativo" else "Local desativado",Modifier.padding(start=12.dp)) }; Text("Ao desativar, deixa de atualizar e de entrar nas consultas e totais. Os seus registos são conservados.",style=MaterialTheme.typography.bodySmall) }
         item { OutlinedTextField(display,{display=it},label={Text("Nome de apresentação")},placeholder={Text(label(key))},singleLine=true,modifier=Modifier.fillMaxWidth().testTag("place-display")) }
-        item { SettingsRow(R.drawable.ic_person,"Nome na escala",if(id==1) settings.name1 else settings.name2,"edit-name-$id",action=name) }
+        item { SettingsRow(R.drawable.ic_person,"Nome na escala",settings.nameForSlot(id),"edit-name-$id",action=name) }
         item { SettingsRow(R.drawable.ic_euro,"Preço por hora","${euros(java.math.BigDecimal.valueOf(settings.rateAt(key,settings.month.atEndOfMonth()),2))} · ver regra e histórico","place-price-$id",action=price) }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(ScreenSpacing.compact)) {
+                Text("Instituição e modelo de escala", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+                Box {
+                    val presetLabel = PresetRegistry.find(presetId)?.displayName ?: "Personalizado / legenda na folha"
+                    OutlinedButton(onClick = { presetMenuOpen = true }, modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget).testTag("place-preset")) {
+                        Text("Modelo: $presetLabel")
+                    }
+                    DropdownMenu(presetMenuOpen, onDismissRequest = { presetMenuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Personalizado / legenda na folha") }, onClick = { presetId = null; presetMenuOpen = false })
+                        PresetRegistry.all.forEach { preset ->
+                            DropdownMenuItem(text = { Text(preset.displayName) }, onClick = {
+                                presetId = preset.id
+                                policyName = preset.calendarPolicy.name
+                                if (display.isBlank()) display = preset.displayName
+                                presetMenuOpen = false
+                            })
+                        }
+                    }
+                }
+                Column(Modifier.selectableGroup()) {
+                    listOf(
+                        OperatingCalendarPolicy.WEEKDAYS_EXCLUDING_PT_HOLIDAYS to "Seg–Sex (encerra fins-de-semana e feriados)",
+                        OperatingCalendarPolicy.CONTINUOUS_24_7 to "Todos os dias (inclui fins-de-semana e feriados)",
+                    ).forEach { (policy, title) ->
+                        val selected = selectedPolicy == policy
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget)
+                                .selectable(selected, role = Role.RadioButton, onClick = { policyName = policy.name })
+                                .testTag("policy-${policy.name}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected, onClick = null)
+                            Text(title, Modifier.padding(start = 12.dp))
+                        }
+                    }
+                }
+            }
+        }
         item { Text("Localização",style=MaterialTheme.typography.titleLarge,modifier=Modifier.semantics { heading() }) }
         item { OutlinedTextField(address,{address=it},label={Text("Morada do estabelecimento")},minLines=2,modifier=Modifier.fillMaxWidth().testTag("place-address")) }
         item { OutlinedTextField(maps,{maps=it},label={Text("Ligação Google Maps")},supportingText={Text("Cole a ligação partilhada pelo Google Maps. Não é preciso permitir a localização do dispositivo.")},isError=!validMapsUrl(maps),modifier=Modifier.fillMaxWidth().testTag("place-maps")) }
@@ -371,7 +422,7 @@ internal fun notices(
         } }
         item { SettingsRow(R.drawable.ic_calendar,"Cor no Google Calendar",current.googleArgb?.let(::colorName) ?: "Usar a cor do calendário","google-color",action=google) }
         item { Text("A morada e a cor são aplicadas ao rever uma importação. Os eventos existentes exigem confirmação de alterações.",style=MaterialTheme.typography.bodySmall) }
-        item { Button(onClick={save(current.copy(enabled=enabled,name=display.trim(),address=address.trim(),mapsUrl=maps.trim(),palette=palette))},enabled=valid,modifier=Modifier.fillMaxWidth().heightIn(min=ScreenSpacing.touchTarget).testTag("save-place")) { Text("Guardar local") } }
+        item { Button(onClick={save(current.copy(enabled=enabled,name=display.trim(),address=address.trim(),mapsUrl=maps.trim(),palette=palette,presetId=presetId,calendarPolicy=selectedPolicy))},enabled=valid,modifier=Modifier.fillMaxWidth().heightIn(min=ScreenSpacing.touchTarget).testTag("save-place")) { Text("Guardar local") } }
         item { OutlinedButton(onClick=cancel,modifier=Modifier.fillMaxWidth().heightIn(min=ScreenSpacing.touchTarget)) { Text("Cancelar") } }
     }
 }

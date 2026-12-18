@@ -56,8 +56,7 @@ internal fun HomeScreen(
     val nextAmount = remember(next, all, preferences) { workAmount(next, preferences, all) }
     val nextMinutes = remember(next, all, preferences) { workMinutes(next, preferences, all) }
     val places = remember(preferences) {
-        val sourcePrefix = if (preferences.synthetic) "demo" else "source"
-        (1..2).map { "$sourcePrefix-$it" }.filter(preferences::enabled)
+        preferences.sourceIds().filter(preferences::enabled)
     }
     val totals = remember(entries, all, preferences, monthlyBoundary) {
         if (entries.isEmpty()) null else workTotals(state, month, monthlyBoundary)
@@ -157,7 +156,10 @@ internal fun HomeScreen(
                 Text("A seguir", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
             }
             items(following, key = { "upcoming-${it.stableId}" }, contentType = { "upcoming" }) { shift ->
-                UpcomingShiftRow(shift, preferences.placeName(shift.sourceId), now) { openDate(shift.localDate) }
+                val placeLabel = preferences.placeName(shift.sourceId).let { base ->
+                    shift.sourceEvidence.firstOrNull()?.subUnit?.let { "$base · $it" } ?: base
+                }
+                UpcomingShiftRow(shift, placeLabel, now) { openDate(shift.localDate) }
             }
         }
         if (!state.loading && totals != null) {
@@ -233,7 +235,13 @@ private fun NextShiftCard(
                     byDate.forEach { (date, day) ->
                         Text(displayShiftDate(date, now), style = MaterialTheme.typography.bodyMedium)
                         day.forEach { shift ->
-                            if (commonPlace == null) Text(settings.placeName(shift.sourceId), style = MaterialTheme.typography.titleMedium)
+                            val subUnit = shift.sourceEvidence.firstOrNull()?.subUnit
+                            if (commonPlace == null) {
+                                val titleLabel = settings.placeName(shift.sourceId).let { base -> if (subUnit.isNullOrBlank()) base else "$base · $subUnit" }
+                                Text(titleLabel, style = MaterialTheme.typography.titleMedium)
+                            } else if (!subUnit.isNullOrBlank()) {
+                                Text(subUnit, style = MaterialTheme.typography.labelLarge)
+                            }
                             ShiftTiming(shift)
                         }
                     }

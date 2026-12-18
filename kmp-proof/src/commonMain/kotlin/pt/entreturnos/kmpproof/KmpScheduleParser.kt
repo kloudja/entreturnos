@@ -48,7 +48,35 @@ data class KmpYearMonth(val year: Int, val month: Int) : Comparable<KmpYearMonth
 
 data class KmpConfirmedTimes(val start: LocalTime, val end: LocalTime)
 
-enum class KmpTimeBasis { SOURCE_LEGEND, USER_CONFIRMED }
+enum class KmpTimeBasis { SOURCE_LEGEND, USER_CONFIRMED, PRESET_DICTIONARY }
+
+enum class KmpCodeKind { WORKING, NON_WORKING, MODIFIER }
+
+data class KmpCodeDefinition(
+    val code: String,
+    val kind: KmpCodeKind,
+    val start: LocalTime? = null,
+    val end: LocalTime? = null,
+    val unpaidBreakMinutes: Int? = null,
+    val caseSensitive: Boolean = false,
+) {
+    val hasConfirmedTimes: Boolean get() = kind == KmpCodeKind.WORKING && start != null && end != null
+}
+
+data class KmpCodeDictionary(val entries: List<KmpCodeDefinition> = emptyList()) {
+    val isEmpty: Boolean get() = entries.isEmpty()
+
+    private fun exactKey(raw: String): String = normalizeUnicodeNfc(raw).replace('\u00a0', ' ').trim()
+    private fun foldedKey(raw: String): String = exactKey(raw).lowercase()
+
+    fun resolve(rawCode: String): KmpCodeDefinition? {
+        val exact = exactKey(rawCode)
+        if (exact.isEmpty()) return null
+        entries.firstOrNull { exactKey(it.code) == exact }?.let { return it }
+        val folded = exact.lowercase()
+        return entries.firstOrNull { !it.caseSensitive && foldedKey(it.code) == folded }
+    }
+}
 
 data class KmpEvidence(
     val sheet: Int,
@@ -56,6 +84,8 @@ data class KmpEvidence(
     val header: String,
     val legend: String,
     val timeBasis: KmpTimeBasis = KmpTimeBasis.SOURCE_LEGEND,
+    val subUnit: String? = null,
+    val modifiers: List<String> = emptyList(),
 )
 
 data class KmpParseWarning(
@@ -91,6 +121,10 @@ data class KmpSourceConfig(
     val allowCombinedCodes: Boolean = false,
     val unpaidBreakByCode: Map<String, Int> = emptyMap(),
     val confirmedTimesByCode: Map<String, KmpConfirmedTimes> = emptyMap(),
+    val dictionary: KmpCodeDictionary = KmpCodeDictionary(),
+    val requireInSheetLegend: Boolean = true,
+    val scopeTimeNotesToPersonRow: Boolean = false,
+    val trackSubUnitBlocks: Boolean = false,
 )
 
 data class KmpParseResult(
@@ -118,13 +152,16 @@ private val DMY_DOT = Regex("^(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})$")
 private val YMD_ISO = Regex("^(\\d{4})-(\\d{2})-(\\d{2})$")
 private val DAY_LIKE_DATE = Regex("\\d{1,4}[/.-]\\d{1,2}[/.-]\\d{1,4}")
 private val CODE_CELL_REGEX = Regex("[A-Za-z](?:/[A-Za-z])*")
+private val MULTI_CODE_CELL_REGEX = Regex("[A-Za-z][A-Za-z0-9*]*(?:/[A-Za-z][A-Za-z0-9*]*)*")
 private val SINGLE_LETTER = Regex("[A-Z]")
+private val VALID_CONFIG_CODE = Regex("[^\\s/\\u0000]{1,24}")
 private val UNSTRUCTURED_CLOCK = Regex("\\d{1,2}[:hH]")
 
 private data class Legend(val start: LocalTime, val end: LocalTime, val ref: String)
 
 private const val CLOCK = "(\\d{1,2})[:hH](\\d{2})?"
 private val LEGEND_PATTERN = Regex("^\\s*([A-Z])\\s*[-:–]\\s*$CLOCK\\s*(?:às|as|[-–])\\s*$CLOCK\\s*$", RegexOption.IGNORE_CASE)
+private val MULTI_LEGEND_PATTERN = Regex("^\\s*([A-Za-z][A-Za-z0-9*]{0,15})\\s*[-:–]\\s*$CLOCK\\s*(?:às|as|[-–])\\s*$CLOCK\\s*$", RegexOption.IGNORE_CASE)
 
 private fun parseMonth(value: String): KmpYearMonth? {
     val text = normalizeName(value)
@@ -152,15 +189,33 @@ private fun parseTextDate(raw: String): LocalDate? {
     return null
 }
 
-private fun parseLegend(cell: KmpCell): Pair<String, Legend>? {
-    val m = LEGEND_PATTERN.matchEntire(cell.text.replace('\u00a0', ' ')) ?: return null
+private fun parseLegend(cell: KmpCell, allowMultiChar: Boolean): Pair<String, Legend>? {
+    val pattern = if (allowMultiChar) MULTI_LEGEND_PATTERN else LEGEND_PATTERN
+    val m = pattern.matchEntire(cell.text.replace('\u00a0', ' ')) ?: return null
     return runCatching {
-        m.groupValues[1].uppercase() to Legend(
+        normalizeUnicodeNfc(m.groupValues[1]).trim().uppercase() to Legend(
             LocalTime(m.groupValues[2].toInt(), m.groupValues[3].ifEmpty { "0" }.toInt()),
             LocalTime(m.groupValues[4].toInt(), m.groupValues[5].ifEmpty { "0" }.toInt()),
             cell.ref,
         )
     }.getOrNull()
+}
+
+private fun isCategoryHeaderLabel(text: String): Boolean {
+    val low = normalizeName(text)
+    return low.startsWith("enferm") || low.startsWith("auxiliar") || low.startsWith("médic") ||
+        low.startsWith("medic") || low.startsWith("assist") || low.startsWith("técnic") ||
+        low.startsWith("tecnic") || low == "profissionais" || low == "total" || low == "totais"
+}
+
+private fun isSubUnitHeaderLabel(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty() || isCategoryHeaderLabel(trimmed)) return false
+    val low = normalizeName(trimmed)
+    return low.startsWith("ucsp") || low.startsWith("usf") || low.startsWith("ucc") ||
+        low.startsWith("usp") || low.startsWith("cac") || low.startsWith("equipa") ||
+        low.startsWith("serviço") || low.startsWith("servico") || low.startsWith("unidade") ||
+        low.startsWith("pólo") || low.startsWith("polo") || low.startsWith("ala ")
 }
 
 internal val LISBON_ZONE: TimeZone = TimeZone.of("Europe/Lisbon")
@@ -200,8 +255,13 @@ class KmpScheduleParser {
     fun parseBytes(bytes: ByteArray, config: KmpSourceConfig): KmpParseResult {
         require(config.sourceId.isNotBlank() && config.personKey.isNotBlank() && normalizeName(config.exactName).isNotEmpty())
         require('\u0000' !in config.sourceId && '\u0000' !in config.personKey)
-        require(config.unpaidBreakByCode.all { SINGLE_LETTER.matches(it.key) && it.value >= 0 })
-        require(config.confirmedTimesByCode.all { SINGLE_LETTER.matches(it.key) && it.value.start != it.value.end })
+        val allowMultiChar = !config.dictionary.isEmpty || !config.requireInSheetLegend
+        require(config.unpaidBreakByCode.all {
+            (if (allowMultiChar) VALID_CONFIG_CODE.matches(it.key) else SINGLE_LETTER.matches(it.key)) && it.value >= 0
+        })
+        require(config.confirmedTimesByCode.all {
+            (if (allowMultiChar) VALID_CONFIG_CODE.matches(it.key) else SINGLE_LETTER.matches(it.key)) && it.value.start != it.value.end
+        })
 
         val acceptedNames = buildSet {
             add(normalizeName(config.exactName))
@@ -262,7 +322,7 @@ class KmpScheduleParser {
             sheetMonth = ym
             if (people.isEmpty()) w(null, "PERSON_NOT_FOUND_IN_SHEET", true)
 
-            val legendCells = sheet.cells.mapNotNull { c -> parseLegend(c)?.let { Triple(c, it.first, it.second) } }
+            val legendCells = sheet.cells.mapNotNull { c -> parseLegend(c, allowMultiChar)?.let { Triple(c, it.first, it.second) } }
             val legends = legendCells.groupBy { it.second }
             val blocked = mutableSetOf<String>()
             legends.forEach { (code, entries) ->
@@ -272,12 +332,45 @@ class KmpScheduleParser {
                 }
             }
 
+            val matchedPersonRows = people.map { row(it.ref) }.toSet()
+            val quarantinedPersonRows = mutableSetOf<Int>()
+            val quarantinedCommentCells = mutableSetOf<String>()
             val unparsedTimes = sheet.cells.filter { c ->
                 !c.formula && UNSTRUCTURED_CLOCK.containsMatchIn(c.text) && legendCells.none { it.first.ref == c.ref }
             }
-            if (unparsedTimes.isNotEmpty()) {
-                unparsedTimes.forEach { w(it.ref, "UNSTRUCTURED_TIME_NOTE", people.isNotEmpty()) }
-                continue
+            if (!config.scopeTimeNotesToPersonRow) {
+                if (unparsedTimes.isNotEmpty()) {
+                    unparsedTimes.forEach { w(it.ref, "UNSTRUCTURED_TIME_NOTE", people.isNotEmpty()) }
+                    continue
+                }
+            } else {
+                val colARows = sheet.cells.filter { column(it.ref) == 1 && !it.formula && it.text.isNotBlank() }
+                    .associate { row(it.ref) to it.text.trim() }
+                var sheetLevelUnparsed = false
+                for (noteCell in unparsedTimes) {
+                    val r = row(noteCell.ref)
+                    if (r in matchedPersonRows) {
+                        w(noteCell.ref, "UNSTRUCTURED_TIME_NOTE", true)
+                        quarantinedPersonRows += r
+                    } else {
+                        val rowLabel = colARows[r]
+                        val belongsToOtherPerson = rowLabel != null && !isCategoryHeaderLabel(rowLabel) && !isSubUnitHeaderLabel(rowLabel)
+                        if (belongsToOtherPerson) {
+                            w(noteCell.ref, "UNSTRUCTURED_TIME_NOTE", false)
+                        } else {
+                            w(noteCell.ref, "UNSTRUCTURED_TIME_NOTE", people.isNotEmpty())
+                            sheetLevelUnparsed = true
+                        }
+                    }
+                }
+                for ((ref, texts) in sheet.comments) {
+                    if (texts.any { UNSTRUCTURED_CLOCK.containsMatchIn(it) }) {
+                        val isOwn = row(ref) in matchedPersonRows
+                        w(ref, "UNSTRUCTURED_TIME_NOTE", isOwn)
+                        if (isOwn) quarantinedCommentCells += ref
+                    }
+                }
+                if (sheetLevelUnparsed) continue
             }
 
             fun headerDate(c: KmpCell): LocalDate? {
@@ -306,6 +399,18 @@ class KmpScheduleParser {
                 continue
             }
 
+            val subUnitByHeaderRow: Map<Int, String?> = if (!config.trackSubUnitBlocks) emptyMap() else {
+                val colAByRow = sheet.cells.filter { column(it.ref) == 1 && !it.formula && it.text.isNotBlank() }
+                    .associate { row(it.ref) to it.text.trim() }
+                var activeSubUnit: String? = null
+                val mapped = mutableMapOf<Int, String?>()
+                for (r in (colAByRow.keys + headers.keys).sorted()) {
+                    colAByRow[r]?.let { txt -> if (isSubUnitHeaderLabel(txt)) activeSubUnit = txt }
+                    if (r in headers) mapped[r] = activeSubUnit
+                }
+                mapped
+            }
+
             val datesByRow = headers.mapValues { (_, cells) ->
                 cells.firstOrNull { column(it.ref) == 1 && it.numeric && it.text.isNotBlank() }
                     ?.let { w(it.ref, "NUMERIC_PERSON_COLUMN_HEADER") }
@@ -330,6 +435,11 @@ class KmpScheduleParser {
             }
 
             if (people.isEmpty()) continue
+            val normalizedBreaks = config.unpaidBreakByCode.entries.associate { normalizeUnicodeNfc(it.key).trim().lowercase() to it.value }
+            val normalizedConfirmed = config.confirmedTimesByCode.entries.associate { normalizeUnicodeNfc(it.key).trim().lowercase() to it.value }
+
+            val peopleByHeader = people.groupBy { headers.keys.lastOrNull { h -> h < row(it.ref) } }
+            val ambiguousHeaders = peopleByHeader.filter { (h, rowsInBlock) -> h != null && rowsInBlock.size > 1 }.keys
 
             for (person in people) {
                 fun pw(cell: String?, code: String, date: LocalDate? = null) = w(cell, code, true, date)
@@ -342,11 +452,19 @@ class KmpScheduleParser {
                     pw(person.ref, "PERSON_WITHOUT_HEADER")
                     continue
                 }
+                if (headerRow in ambiguousHeaders) {
+                    pw(person.ref, "AMBIGUOUS_PERSON_MATCH")
+                    continue
+                }
+                if (row(person.ref) in quarantinedPersonRows) continue
                 val dates = datesByRow.getValue(headerRow)
+                val subUnit = subUnitByHeaderRow[headerRow]
                 for (cell in sheet.cells.filter { row(it.ref) == row(person.ref) && column(it.ref) > 1 && it.text.isNotBlank() }) {
+                    if (cell.ref in quarantinedCommentCells) continue
                     val dateHeader = dates[column(cell.ref)]
                     if (dateHeader == null) {
-                        if (!cell.formula && CODE_CELL_REGEX.matches(cell.text.trim())) {
+                        val pattern = if (allowMultiChar) MULTI_CODE_CELL_REGEX else CODE_CELL_REGEX
+                        if (!cell.formula && pattern.matches(cell.text.trim())) {
                             pw(cell.ref, "CODE_WITHOUT_VALID_DAY")
                         }
                         continue
@@ -355,23 +473,61 @@ class KmpScheduleParser {
                         pw(cell.ref, "FORMULA_OR_MERGED_SHIFT", dateHeader.first)
                         continue
                     }
-                    val codes = cell.text.trim().uppercase().split('/')
+                    val rawTrimmed = normalizeUnicodeNfc(cell.text).replace('\u00a0', ' ').trim()
+                    if (config.dictionary.resolve(rawTrimmed)?.kind == KmpCodeKind.NON_WORKING) continue
+
+                    val codes = rawTrimmed.split('/').map { it.trim() }
                     if (codes.size > 1 && !config.allowCombinedCodes) {
                         pw(cell.ref, "COMBINED_CODE_UNCONFIRMED", dateHeader.first)
                         continue
                     }
-                    if (codes.distinct().size != codes.size || codes.any { !SINGLE_LETTER.matches(it) || it !in legends || it in blocked }) {
+                    val foldedCodes = codes.map { it.lowercase() }
+                    if (foldedCodes.distinct().size != foldedCodes.size || codes.any { it.isEmpty() }) {
                         pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first)
                         continue
                     }
                     val pending = mutableListOf<KmpShift>()
                     var invalid = false
-                    for (code in codes) {
-                        val l = legends.getValue(code).first().third
-                        val confirmed = config.confirmedTimesByCode[code]
-                        val times = confirmed ?: KmpConfirmedTimes(l.start, l.end)
-                        if (confirmed != null && (l.start != confirmed.start || l.end != confirmed.end)) {
-                            pw(cell.ref, "CONFIRMED_TIME_OVERRIDE", dateHeader.first)
+                    for (rawCode in codes) {
+                        val upperCode = rawCode.uppercase()
+                        val foldedCode = rawCode.lowercase()
+                        val dictDef = config.dictionary.resolve(rawCode)
+                        if (dictDef?.kind == KmpCodeKind.NON_WORKING) {
+                            pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); invalid = true; continue
+                        }
+                        if (!allowMultiChar && !SINGLE_LETTER.matches(upperCode)) {
+                            pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); invalid = true; continue
+                        }
+                        if (upperCode in blocked) {
+                            pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); invalid = true; continue
+                        }
+                        val sheetLegend = legends[upperCode]?.first()?.third
+                        val confirmed = normalizedConfirmed[foldedCode]
+                        val times: KmpConfirmedTimes
+                        val legendRef: String
+                        val basis: KmpTimeBasis
+                        when {
+                            sheetLegend != null -> {
+                                times = confirmed ?: KmpConfirmedTimes(sheetLegend.start, sheetLegend.end)
+                                if (confirmed != null && (sheetLegend.start != confirmed.start || sheetLegend.end != confirmed.end)) {
+                                    pw(cell.ref, "CONFIRMED_TIME_OVERRIDE", dateHeader.first)
+                                }
+                                legendRef = sheetLegend.ref
+                                basis = if (confirmed == null) KmpTimeBasis.SOURCE_LEGEND else KmpTimeBasis.USER_CONFIRMED
+                            }
+                            !config.requireInSheetLegend && confirmed != null -> {
+                                times = confirmed
+                                legendRef = "USER_CONFIRMED:$upperCode"
+                                basis = KmpTimeBasis.USER_CONFIRMED
+                            }
+                            !config.requireInSheetLegend && dictDef != null && dictDef.hasConfirmedTimes -> {
+                                times = KmpConfirmedTimes(dictDef.start!!, dictDef.end!!)
+                                legendRef = "PRESET:${dictDef.code}"
+                                basis = KmpTimeBasis.PRESET_DICTIONARY
+                            }
+                            else -> {
+                                pw(cell.ref, "UNKNOWN_OR_AMBIGUOUS_CODE", dateHeader.first); invalid = true; continue
+                            }
                         }
                         val date = dateHeader.first
                         val start = date.atTime(times.start)
@@ -385,22 +541,22 @@ class KmpScheduleParser {
                             continue
                         }
                         val duration = (endInstant - startInstant).inWholeMinutes
-                        val pause = config.unpaidBreakByCode[code]
+                        val pause = normalizedBreaks[foldedCode] ?: dictDef?.unpaidBreakMinutes
                         if (pause != null && pause >= duration) {
                             pw(cell.ref, "INVALID_BREAK", dateHeader.first)
                             invalid = true
                             continue
                         }
                         if (pause == null) pw(cell.ref, "BREAK_UNCONFIRMED", dateHeader.first)
-                        val id = sha256Hex(
-                            listOf(
-                                config.sourceId,
-                                config.personKey,
-                                date.toString(),
-                                formatIsoDateTime(start),
-                                formatIsoDateTime(end),
-                            ).joinToString("\u0000"),
-                        )
+                        val idParts = buildList {
+                            add(config.sourceId)
+                            add(config.personKey)
+                            add(date.toString())
+                            add(formatIsoDateTime(start))
+                            add(formatIsoDateTime(end))
+                            if (subUnit != null) add(subUnit)
+                        }
+                        val id = sha256Hex(idParts.joinToString("\u0000"))
                         pending += KmpShift(
                             sourceId = config.sourceId,
                             personKey = config.personKey,
@@ -416,14 +572,15 @@ class KmpScheduleParser {
                                     sheet = sheet.ordinal,
                                     cell = cell.ref,
                                     header = dateHeader.second,
-                                    legend = l.ref,
-                                    timeBasis = if (confirmed == null) KmpTimeBasis.SOURCE_LEGEND else KmpTimeBasis.USER_CONFIRMED,
+                                    legend = legendRef,
+                                    timeBasis = basis,
+                                    subUnit = subUnit,
                                 ),
                             ),
                             stableId = id,
                         )
                     }
-                    if (pending.sortedBy { it.startLocalDateTime }.zipWithNext().any { (a, b) -> a.endLocalDateTime > b.startLocalDateTime }) {
+                    if (!invalid && pending.sortedBy { it.startLocalDateTime }.zipWithNext().any { (a, b) -> a.endLocalDateTime > b.startLocalDateTime }) {
                         pw(cell.ref, "OVERLAPPING_COMBINATION", dateHeader.first)
                         invalid = true
                     }

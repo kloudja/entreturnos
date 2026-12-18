@@ -55,12 +55,14 @@ internal fun calendarInput(state: ScreenState, date: LocalDate, source: String?)
     val all=sourceShifts(state)
     val shifts = all.filter { it.localDate == date && (source == null || source == it.sourceId) }
     val candidates = shifts.sortedWith(compareBy<Shift> { it.startLocalDateTime }.thenBy { it.sourceId }.thenBy { it.stableId }).map { shift ->
-        val name = if (shift.sourceId.endsWith("1")) state.settings.name1 else state.settings.name2
+        val name = state.settings.nameForSource(shift.sourceId)
         val group = calendarHash(listOf(shift.sourceId, shift.personKey, normalizeName(name), date).joinToString("\u0000"))
         val evidence = shift.sourceEvidence.map { "${it.sheet}:${it.cell}:${it.header}:${it.legend}:${it.timeBasis}" }.distinct().sorted()
         val config=state.settings.place(shift.sourceId)
-        val fields = confirmedCalendarFields(shift)?.copy(title="Turno · ${state.settings.placeName(shift.sourceId)}",
-            location=config.address.ifBlank { state.settings.placeName(shift.sourceId) }, colorKey=config.googleColor)
+        val subUnit = shift.sourceEvidence.firstOrNull()?.subUnit
+        val displayTitle = state.settings.placeName(shift.sourceId).let { base -> if (subUnit.isNullOrBlank()) base else "$base · $subUnit" }
+        val fields = confirmedCalendarFields(shift)?.copy(title="Turno · $displayTitle",
+            location=config.address.ifBlank { displayTitle }, colorKey=config.googleColor)
         val edit=resolveEdit(shift,state.settings,all)
         val overlap = all.any(shift::overlaps)
         CalendarCandidate(shift.stableId, group, if (evidence.isEmpty()) "" else calendarHash(evidence.joinToString("|")),

@@ -269,6 +269,7 @@ fun main(args: Array<String>) {
         val rejected = parse(base("Abril 2032", shifts = mapOf("AF4" to "A")))
         check(rejected.warnings.any { it.code == "CODE_WITHOUT_VALID_DAY" && it.personKey == explicit.personKey && it.month == YearMonth.of(2032, 4) })
     }
+    count += runMultiInstitutionTests(dir)
     println("RESULT $count JVM tests passed")
     if (args.isNotEmpty()) privateSmoke(Path.of(args[0]))
 }

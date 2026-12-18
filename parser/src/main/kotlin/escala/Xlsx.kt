@@ -15,7 +15,14 @@ internal fun Element.elements(tag: String): List<Element> =
 internal fun column(ref: String): Int = ref.takeWhile { it.isLetter() }.fold(0) { n, c -> n * 26 + c.code - 64 }
 internal fun row(ref: String): Int = ref.dropWhile { it.isLetter() }.toInt()
 internal data class Cell(val ref: String, val text: String, val numeric: Boolean, val dateStyle: Boolean, val formula: Boolean)
-internal data class Sheet(val ordinal: Int, val name: String, val hidden: Boolean, val cells: List<Cell>, val merges: List<String>) {
+internal data class Sheet(
+    val ordinal: Int,
+    val name: String,
+    val hidden: Boolean,
+    val cells: List<Cell>,
+    val merges: List<String>,
+    val comments: Map<String, List<String>> = emptyMap(),
+) {
     fun merged(ref: String): Boolean = merges.any {
         val ends = it.split(':'); val a = ends.first(); val b = ends.last()
         column(ref) in column(a)..column(b) && row(ref) in row(a)..row(b) && a != b
@@ -23,7 +30,12 @@ internal data class Sheet(val ordinal: Int, val name: String, val hidden: Boolea
 }
 internal data class Workbook(val sheets: List<Sheet>, val date1904: Boolean)
 
-/** Bounded OOXML reader: values only, never evaluates formulas or opens external relationships. */
+/** True when [zip] contains a supported spreadsheet workbook root (OOXML .xlsx or BIFF12 .xlsb). */
+fun isSupportedSpreadsheetZip(zip: ZipFile): Boolean =
+    zip.getEntry("[Content_Types].xml") != null &&
+        (zip.getEntry("xl/workbook.xml") != null || zip.getEntry("xl/workbook.bin") != null)
+
+/** Bounded OOXML (.xlsx) and BIFF12 (.xlsb) reader: values only, never evaluates formulas or opens external relationships. */
 internal object Xlsx {
     fun read(path: Path): Workbook = ZipFile(path.toFile()).use { zip ->
         require(zip.size() <= 4096) { "XLSX_ENTRY_LIMIT" }
@@ -38,6 +50,27 @@ internal object Xlsx {
             runCatching { setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "") }
             runCatching { isXIncludeAware = false }
             isExpandEntityReferences = false
+        }
+        fun parseSafeXmlBytes(bytes: ByteArray): Element {
+            require(bytes.size <= 8 * 1024 * 1024) { "XLSX_PART_LIMIT" }
+            // Android JAXP does not support every desktop hardening flag. Fail closed
+            // before DOM: only UTF-8 OOXML, no NUL/DTD/entity declarations.
+            val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes)).toString()
+            require('\u0000' !in text && !Regex("<!\\s*(DOCTYPE|ENTITY)", RegexOption.IGNORE_CASE).containsMatchIn(text)) { "XLSX_UNSAFE_XML" }
+            val encoding = Regex("encoding\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)
+            require(encoding == null || encoding.equals("UTF-8", true)) { "XLSX_XML_ENCODING" }
+            val builder = factory.newDocumentBuilder()
+            builder.setEntityResolver { _, _ -> throw org.xml.sax.SAXException("XLSX_EXTERNAL_ENTITY") }
+            builder.setErrorHandler(object : org.xml.sax.helpers.DefaultHandler() {
+                override fun error(e: org.xml.sax.SAXParseException) { throw e }
+                override fun fatalError(e: org.xml.sax.SAXParseException) { throw e }
+            })
+            return builder.parse(bytes.inputStream()).documentElement
+        }
+        // Dispatch to bounded BIFF12 (.xlsb) reader when workbook.bin is present without workbook.xml.
+        if (zip.getEntry("xl/workbook.xml") == null && zip.getEntry("xl/workbook.bin") != null) {
+            return Xlsb.read(zip, ::parseSafeXmlBytes)
         }
         fun xml(name: String): Element {
             val entry = zip.getEntry(name) ?: error("XLSX_MISSING_PART")
@@ -54,20 +87,7 @@ internal object Xlsx {
             require(bytes.size <= 8 * 1024 * 1024) { "XLSX_PART_LIMIT" }
             total += bytes.size
             require(total <= 64 * 1024 * 1024) { "XLSX_TOTAL_LIMIT" }
-            // Android JAXP does not support every desktop hardening flag. Fail closed
-            // before DOM: only UTF-8 OOXML, no NUL/DTD/entity declarations.
-            val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes)).toString()
-            require('\u0000' !in text && !Regex("<!\\s*(DOCTYPE|ENTITY)", RegexOption.IGNORE_CASE).containsMatchIn(text)) { "XLSX_UNSAFE_XML" }
-            val encoding = Regex("encoding\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE).find(text)?.groupValues?.get(1)
-            require(encoding == null || encoding.equals("UTF-8", true)) { "XLSX_XML_ENCODING" }
-            val builder = factory.newDocumentBuilder()
-            builder.setEntityResolver { _, _ -> throw org.xml.sax.SAXException("XLSX_EXTERNAL_ENTITY") }
-            builder.setErrorHandler(object : org.xml.sax.helpers.DefaultHandler() {
-                override fun error(e: org.xml.sax.SAXParseException) { throw e }
-                override fun fatalError(e: org.xml.sax.SAXParseException) { throw e }
-            })
-            return builder.parse(bytes.inputStream()).documentElement
+            return parseSafeXmlBytes(bytes)
         }
         val strings = if (zip.getEntry("xl/sharedStrings.xml") != null)
             xml("xl/sharedStrings.xml").elements("si").map { si -> si.elements("t").joinToString("") { it.textContent } } else emptyList()

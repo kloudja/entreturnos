@@ -1,5 +1,6 @@
 package pt.escala.offline
 
+import escala.OperatingCalendarPolicy
 import escala.Shift
 import escala.normalizeName
 import java.math.BigDecimal
@@ -16,9 +17,24 @@ fun changeRate(points: List<RatePoint>, cents: Long, from: LocalDate?): List<Rat
     return if (from == null) listOf(RatePoint(RATE_BEGIN, cents))
     else (points.filter { it.date < from } + RatePoint(from, cents)).sortedBy { it.date }
 }
-data class PlacePreference(val enabled: Boolean = true, val name: String = "", val address: String = "",
-    val mapsUrl: String = "", val palette: Int = 0, val rates: List<RatePoint>? = null,
-    val googleAccount: String? = null, val googleColor: String? = null, val googleArgb: Int? = null)
+
+/** Extracts the 1-based slot index from IDs like "source-1", "source-3", "demo-2". */
+fun sourceSlot(id: String): Int? = id.substringAfterLast('-').toIntOrNull()?.takeIf { it >= 1 }
+
+data class PlacePreference(
+    val enabled: Boolean = true,
+    val name: String = "",
+    val address: String = "",
+    val mapsUrl: String = "",
+    val palette: Int = 0,
+    val rates: List<RatePoint>? = null,
+    val googleAccount: String? = null,
+    val googleColor: String? = null,
+    val googleArgb: Int? = null,
+    val exactName: String = "",
+    val presetId: String? = null,
+    val calendarPolicy: OperatingCalendarPolicy = OperatingCalendarPolicy.WEEKDAYS_EXCLUDING_PT_HOLIDAYS,
+)
 enum class Attendance { AUTO, DONE, MISSED }
 data class ExtraPeriod(val start: LocalTime, val end: LocalTime) {
     val minutes: Long get() = ChronoUnit.MINUTES.between(start, end).let { if (it <= 0) it + 1440 else it }
@@ -33,7 +49,10 @@ data class ShiftEdit(val id: String, val group: String, val evidence: String, va
 data class PersonalState(val globalRates: List<RatePoint> = listOf(RatePoint(RATE_BEGIN, 1600)),
     val places: Map<Int, PlacePreference> = mapOf(1 to PlacePreference(palette = 0), 2 to PlacePreference(palette = 1)),
     val edits: List<ShiftEdit> = emptyList()) {
-    fun place(id: String) = places[if (id.endsWith("1")) 1 else 2] ?: PlacePreference()
+    fun place(id: String): PlacePreference {
+        val slot = sourceSlot(id) ?: if (id.endsWith("1")) 1 else 2
+        return places[slot] ?: PlacePreference(palette = (slot - 1).coerceAtLeast(0) % paletteNames.size)
+    }
     fun rate(id: String, date: LocalDate): Long {
         val own = place(id).rates?.filter { it.date <= date }?.maxByOrNull { it.date }?.cents
         return if (own == null || own == -1L) rateOn(globalRates, date) else own
@@ -49,6 +68,20 @@ fun Settings.place(id: String) = configuration().place(id)
 fun Settings.placeName(id: String) = place(id).name.ifBlank { label(id) }
 fun Settings.rateAt(id: String, date: LocalDate) = configuration().rate(id, date)
 fun Settings.enabled(id: String) = place(id).enabled
+fun Settings.calendarPolicy(id: String): OperatingCalendarPolicy = place(id).calendarPolicy
+fun Settings.placeSlots(): List<Int> = if (synthetic) listOf(1, 2) else (setOf(1, 2) + configuration().places.keys + namesBySlot.keys).filter { it >= 1 }.sorted()
+fun Settings.sourceIds(): List<String> = placeSlots().map { if (synthetic) "demo-$it" else "source-$it" }
+fun Settings.nameForSlot(slot: Int): String = when (slot) {
+    1 -> name1.ifBlank { configuration().places[1]?.exactName.orEmpty() }
+    2 -> name2.ifBlank { configuration().places[2]?.exactName.orEmpty() }
+    else -> namesBySlot[slot]?.takeIf { it.isNotBlank() } ?: configuration().places[slot]?.exactName.orEmpty()
+}
+fun Settings.nameForSource(sourceId: String): String = nameForSlot(sourceSlot(sourceId) ?: if (sourceId.endsWith("1")) 1 else 2)
+fun Settings.anyContinuousPlace(source: String? = null): Boolean {
+    val ids = if (source != null) listOf(source) else sourceIds().filter(::enabled)
+    return ids.any { calendarPolicy(it) == OperatingCalendarPolicy.CONTINUOUS_24_7 }
+}
+
 fun validMapsUrl(text: String): Boolean = text.isBlank() || runCatching {
     val uri = java.net.URI(text.trim())
     uri.scheme == "https" && uri.userInfo == null && uri.port == -1 &&
@@ -81,15 +114,23 @@ fun nationalHolidays(year: Int): Map<LocalDate, String> = holidaysCache.computeI
 }
 fun holiday(date: LocalDate) = nationalHolidays(date.year)[date]
 fun openDay(date: LocalDate) = date.dayOfWeek.value <= 5 && holiday(date) == null
+fun openDay(date: LocalDate, policy: OperatingCalendarPolicy): Boolean = when (policy) {
+    OperatingCalendarPolicy.WEEKDAYS_EXCLUDING_PT_HOLIDAYS -> openDay(date)
+    OperatingCalendarPolicy.CONTINUOUS_24_7 -> true
+}
 fun businessDays(month: YearMonth) = (1..month.lengthOfMonth()).count { openDay(month.atDay(it)) }
-fun sourceShifts(state: ScreenState): List<Shift> = state.snapshot?.shifts.orEmpty().filter { state.settings.enabled(it.sourceId) && openDay(it.localDate) }
+fun sourceShifts(state: ScreenState): List<Shift> = state.snapshot?.shifts.orEmpty().filter {
+    state.settings.enabled(it.sourceId) && openDay(it.localDate, state.settings.calendarPolicy(it.sourceId))
+}
 fun shiftGroup(shift: Shift, settings: Settings): String {
-    val name = if (shift.sourceId.endsWith("1")) settings.name1 else settings.name2
+    val name = settings.nameForSource(shift.sourceId)
     return calendarHash(listOf(shift.sourceId, shift.personKey, normalizeName(name), shift.localDate).joinToString("\u0000"))
 }
-fun editSource(edit:ShiftEdit,settings:Settings):String? = (1..2).map { if(settings.synthetic) "demo-$it" else "source-$it" }.firstOrNull { id ->
-    val name=if(id.endsWith("1")) settings.name1 else settings.name2
-    edit.group==calendarHash(listOf(id,APP_PERSON_KEY,normalizeName(name),edit.originalStart.toLocalDate()).joinToString("\u0000"))
+fun editSource(edit: ShiftEdit, settings: Settings): String? = settings.placeSlots().map {
+    if (settings.synthetic) "demo-$it" else "source-$it"
+}.firstOrNull { id ->
+    val name = settings.nameForSource(id)
+    edit.group == calendarHash(listOf(id, APP_PERSON_KEY, normalizeName(name), edit.originalStart.toLocalDate()).joinToString("\u0000"))
 }
 fun shiftEvidence(shift: Shift): String = shift.sourceEvidence.map { "${it.sheet}:${it.cell}:${it.header}:${it.legend}:${it.timeBasis}" }
     .distinct().sorted().let { if (it.isEmpty()) "" else calendarHash(it.joinToString("|")) }
@@ -141,8 +182,9 @@ fun workTotals(state: ScreenState, month: YearMonth, now: Instant, source: Strin
     val entries = all.filter { YearMonth.from(it.localDate) == month && (source == null || it.sourceId == source) }
     val done = entries.filter { val r = resolveEdit(it, state.settings, all); if(r.review) shiftEnded(it,now) else performed(it, r.edit, now) }
     val days = entries.filter { resolveEdit(it, state.settings, all).edit?.attendance != Attendance.MISSED }.map { it.localDate }.distinct().size
+    val available = if (state.settings.anyContinuousPlace(source)) month.lengthOfMonth() else businessDays(month)
     return WorkTotals(workAmount(entries, state.settings, all), workAmount(done, state.settings, all),
-        workMinutes(entries, state.settings, all), workMinutes(done, state.settings, all), days, businessDays(month))
+        workMinutes(entries, state.settings, all), workMinutes(done, state.settings, all), days, available)
 }
 fun workDaily(shifts: List<Shift>, settings: Settings, all: List<Shift> = shifts): Map<LocalDate, BigDecimal?> {
     val contributions = mutableMapOf<LocalDate, MutableList<BigDecimal?>>()

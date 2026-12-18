@@ -34,9 +34,15 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
                 val revision = configuration to reload
                 // Never retain a different person's results while re-filtering.
                 val previous = _state.value
-                val samePlaces = (1..2).all { settings.enabled("source-$it") == previous.settings.enabled("source-$it") }
+                val slots = settings.placeSlots()
+                val prevSlots = previous.settings.placeSlots()
+                val samePlaces = slots == prevSlots && slots.all {
+                    val id = "source-$it"
+                    settings.enabled(id) == previous.settings.enabled(id) &&
+                        settings.place(id).presetId == previous.settings.place(id).presetId
+                }
                 val sameSources = samePlaces && settings.scenario == previous.settings.scenario &&
-                    settings.name1 == previous.settings.name1 && settings.name2 == previous.settings.name2
+                    slots.all { settings.nameForSlot(it) == previous.settings.nameForSlot(it) }
                 if (!samePlaces) syncJob?.cancel()
 
                 // The repository loads every month. Display and personal-record changes only reproject that snapshot.
@@ -49,9 +55,9 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
                 }
                 try {
                     val snapshot = repository.load(settings)
-                    val links = repository.sourceLinks()
+                    val links = repository.sourceLinks(slots.maxOrNull() ?: 2)
                     val hasOnlineSources = links.any { it.isNotBlank() }
-                    val unreadable = snapshot.sources.isNotEmpty() && snapshot.sources.all { s -> s.result.warnings.any { it.code == "UNREADABLE_XLSX" } }
+                    val unreadable = snapshot.sources.isNotEmpty() && snapshot.sources.all { s -> s.result.warnings.any { it.code in setOf("UNREADABLE_XLSX", "UNREADABLE_PDF", "PDF_REQUIRES_VISUAL_IMPORT") } }
                     val missingCopy = !settings.synthetic && snapshot.sources.isNotEmpty() && snapshot.sources.all { it.cachedAt == 0L }
                     _state.update {
                         it.copy(
@@ -85,9 +91,10 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
     fun demo(scenario: DemoScenario) = viewModelScope.launch { save { prefs.demo(scenario) } }
     fun setAppearance(value: AppAppearance) = viewModelScope.launch { save { prefs.setAppearance(value) } }
     fun rates(a: Long, b: Long) = viewModelScope.launch { save { prefs.rates(a, b) } }
-    fun place(id: Int, value: PlacePreference) = viewModelScope.launch { save { prefs.place(id,value) } }
-    fun price(id: Int?, cents: Long, from: LocalDate?, inherit: Boolean) = viewModelScope.launch { save { prefs.price(id,cents,from,inherit) } }
-    fun editShift(shift: Shift, edit: ShiftEdit) = viewModelScope.launch { val settings=_state.value.settings; save { prefs.shiftEdit(shift,settings,edit) } }
+    fun place(id: Int, value: PlacePreference) = viewModelScope.launch { save { prefs.place(id, value) } }
+    fun addPlace(displayName: String = "", presetId: String? = null) = viewModelScope.launch { save { prefs.addPlace(displayName, presetId) } }
+    fun price(id: Int?, cents: Long, from: LocalDate?, inherit: Boolean) = viewModelScope.launch { save { prefs.price(id, cents, from, inherit) } }
+    fun editShift(shift: Shift, edit: ShiftEdit) = viewModelScope.launch { val settings = _state.value.settings; save { prefs.shiftEdit(shift, settings, edit) } }
 
     internal fun configureSources(sources: List<ScheduleSourceInput>) {
         if (_state.value.savingSources || !validScheduleSources(sources)) return
@@ -96,6 +103,7 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
             try {
                 syncJob?.cancelAndJoin()
                 repository.configureSources(sources)
+                prefs.syncConfiguredSources(sources)
                 opened = false
                 _state.update { it.copy(loading = true, needsSources = false, snapshot = null, lastReadAt = null, syncFeedback = null, syncFinishedAt = 0L, sourcesSaved = it.sourcesSaved + 1) }
                 sourceRevision.update { it + 1 }
@@ -109,30 +117,35 @@ class ScheduleViewModel @JvmOverloads constructor(app: Application,
         if (syncing) return
         val settings = _state.value.settings
         if (settings.synthetic || settings.scenario == DemoScenario.READ_ERROR) {
-            _state.value=_state.value.copy(syncFeedback="Dados de teste relidos",syncFinishedAt=System.currentTimeMillis()); retry.value++; return
+            _state.value = _state.value.copy(syncFeedback = "Dados de teste relidos", syncFinishedAt = System.currentTimeMillis()); retry.value++; return
         }
-        if (!_state.value.hasOnlineSources || (1..2).none { settings.enabled("source-$it") }) return
+        if (!_state.value.hasOnlineSources || settings.placeSlots().none { settings.enabled("source-$it") }) return
         syncing = true
         syncJob = viewModelScope.launch {
-            val started=System.currentTimeMillis()
-            val previous=_state.value.snapshot?.sources.orEmpty().associate { it.id to it.contentKey }
+            val started = System.currentTimeMillis()
+            val previous = _state.value.snapshot?.sources.orEmpty().associate { it.id to it.contentKey }
             _state.value = _state.value.copy(refreshing = true)
             try {
                 repository.refresh(settings) { retry.update { it + 1 } }
-                val result=repository.load(settings)
-                val successes=result.sources.count { it.confirmedAt != null && it.confirmedAt>=started && it.fetchError==null }
-                val message=when { successes==0 -> "Não foi possível atualizar"; successes<result.sources.size -> "Atualização parcial"
-                    result.sources.all { previous[it.id]!=null && previous[it.id]==it.contentKey } -> "Sem alterações nas escalas"; else -> "Escalas atualizadas" }
-                _state.value=_state.value.copy(syncFeedback=message,syncFinishedAt=System.currentTimeMillis())
+                val result = repository.load(settings)
+                val successes = result.sources.count { it.confirmedAt != null && it.confirmedAt >= started && it.fetchError == null }
+                val message = when {
+                    successes == 0 -> "Não foi possível atualizar"
+                    successes < result.sources.size -> "Atualização parcial"
+                    result.sources.all { previous[it.id] != null && previous[it.id] == it.contentKey } -> "Sem alterações nas escalas"
+                    else -> "Escalas atualizadas"
+                }
+                _state.value = _state.value.copy(syncFeedback = message, syncFinishedAt = System.currentTimeMillis())
             }
-            catch (e: CancellationException) { _state.value=_state.value.copy(syncFeedback="Atualização cancelada",syncFinishedAt=System.currentTimeMillis()); throw e }
-            catch (_: Exception) { _state.value=_state.value.copy(syncFeedback="Não foi possível atualizar",syncFinishedAt=System.currentTimeMillis()) }
+            catch (e: CancellationException) { _state.value = _state.value.copy(syncFeedback = "Atualização cancelada", syncFinishedAt = System.currentTimeMillis()); throw e }
+            catch (_: Exception) { _state.value = _state.value.copy(syncFeedback = "Não foi possível atualizar", syncFinishedAt = System.currentTimeMillis()) }
             finally { syncing = false; _state.value = _state.value.copy(refreshing = false); retry.update { it + 1 } }
         }
     }
     fun cancelRefresh() { syncJob?.cancel() }
     fun month(month: YearMonth) = viewModelScope.launch { save { prefs.month(month) } }
     fun names(a: String, b: String) = viewModelScope.launch { save { prefs.names(a, b) } }
+    fun nameForSlot(slot: Int, name: String) = viewModelScope.launch { save { prefs.nameForSlot(slot, name) } }
     private suspend fun save(action: suspend () -> Unit) {
         try { action() } catch (e: CancellationException) { throw e }
         catch (_: Exception) { _state.update { it.copy(saveFailures = it.saveFailures + 1) } }

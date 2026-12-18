@@ -137,6 +137,7 @@ internal fun CalendarTab(
     var mode by rememberSaveable { mutableStateOf(CalendarMode.MONTH) }
     val canNavigate = !state.loading
     val shifts = remember(state.snapshot, state.settings) { sourceShifts(state) }
+    val anyContinuous = remember(state.settings) { state.settings.anyContinuousPlace() }
     val byDay = remember(shifts) {
         shifts.sortedWith(compareBy(Shift::localDate, Shift::startLocalDateTime, Shift::sourceId, Shift::stableId))
             .groupBy(Shift::localDate)
@@ -268,7 +269,7 @@ internal fun CalendarTab(
             val weeks = remember(mode, month, selected) {
                 if (mode == CalendarMode.WEEK) listOf(calendarWeek(selected)) else calendarWeeks(month)
             }
-            CalendarGrid(weeks, month, selected, today, byDay, conflicts, hasSchedule, canNavigate, ::userSelectDay)
+            CalendarGrid(weeks, month, selected, today, byDay, conflicts, hasSchedule, canNavigate, anyContinuous, ::userSelectDay)
         }
         if (hasSchedule) {
             item(key = "agenda-heading") {
@@ -300,7 +301,7 @@ internal fun CalendarTab(
                             Text("Há turnos sobrepostos. Reveja os intervalos antes de os adicionar ao calendário.")
                         }
                     }
-                    if (day.isEmpty()) EmptyAgendaDay(date, today)
+                    if (day.isEmpty()) EmptyAgendaDay(date, today, anyContinuous)
                     else WorkDayCard(state, date, day, amounts[date], now, edit, all = shifts) { import(date, null) }
                 }
             }
@@ -366,6 +367,7 @@ private fun CalendarGrid(
     conflicts: Set<LocalDate>,
     hasSchedule: Boolean,
     canNavigate: Boolean,
+    anyContinuous: Boolean,
     select: (LocalDate) -> Unit
 ) {
     val target = ScreenSpacing.touchTarget
@@ -403,7 +405,7 @@ private fun CalendarGrid(
                             dates.forEach { date ->
                                 CalendarDateCell(
                                     date, month, selected, today, byDay[date].orEmpty(), date in conflicts, hasSchedule, canNavigate,
-                                    Modifier.weight(1f), showWeekday = !regular && !stackedWeekend, select = select
+                                    anyContinuous, Modifier.weight(1f), showWeekday = !regular && !stackedWeekend, select = select
                                 )
                             }
                             if (stackedWeekend) {
@@ -411,7 +413,7 @@ private fun CalendarGrid(
                                     row.drop(5).forEach { date ->
                                         CalendarDateCell(
                                             date, month, selected, today, byDay[date].orEmpty(), date in conflicts, hasSchedule,
-                                            canNavigate, Modifier.fillMaxWidth(), showWeekday = true, select = select
+                                            canNavigate, anyContinuous, Modifier.fillMaxWidth(), showWeekday = true, select = select
                                         )
                                     }
                                 }
@@ -444,6 +446,7 @@ private fun CalendarDateCell(
     hasConflict: Boolean,
     hasSchedule: Boolean,
     canNavigate: Boolean,
+    anyContinuous: Boolean,
     modifier: Modifier,
     showWeekday: Boolean,
     select: (LocalDate) -> Unit
@@ -456,15 +459,16 @@ private fun CalendarDateCell(
     val outsideMonth = dateMonth != month
     val holidayName = holiday(date)
     val weekend = date.dayOfWeek.value >= DayOfWeek.SATURDAY.value
+    val closedDay = !anyContinuous && (holidayName != null || weekend)
     val canSelect = !outsideMonth || (canNavigate && dateMonth in firstCalendarMonth..lastCalendarMonth)
     val off = shiftPeriodColors(ShiftPeriod.OFF)
     val background = when {
-        holidayName != null || weekend -> off.background
+        closedDay -> off.background
         isSelected -> scheme.primaryContainer
         else -> Color.Transparent
     }
     val content = when {
-        holidayName != null || weekend -> off.foreground
+        closedDay -> off.foreground
         outsideMonth -> scheme.onSurfaceVariant
         isSelected -> scheme.onPrimaryContainer
         else -> scheme.onSurface
@@ -473,10 +477,10 @@ private fun CalendarDateCell(
         append(date.format(accessibleDate))
         if (isToday) append(", hoje")
         if (outsideMonth) append(", fora do mês")
+        if (holidayName != null) append(", feriado: $holidayName")
         when {
-            holidayName != null -> append(", feriado: $holidayName")
-            weekend -> append(", centro de saúde encerrado")
-            hasSchedule -> append(", ${shiftCount(shifts.size)}")
+            closedDay && holidayName == null && weekend -> append(", centro de saúde encerrado")
+            hasSchedule && (!closedDay || shifts.isNotEmpty()) -> append(", ${shiftCount(shifts.size)}")
         }
         if (hasConflict) append(", conflito de horários")
     }
@@ -507,8 +511,6 @@ private fun CalendarDateCell(
                 maxLines = 1
             )
             when {
-                holidayName != null -> Text("F", style = MaterialTheme.typography.labelSmall, color = content)
-                weekend -> Text("×", style = MaterialTheme.typography.labelSmall, color = content)
                 hasConflict -> Text(
                     "!${shifts.size}",
                     style = MaterialTheme.typography.labelSmall,
@@ -522,6 +524,8 @@ private fun CalendarDateCell(
                         Box(Modifier.size(width = 8.dp, height = 3.dp).background(color, CircleShape))
                     }
                 }
+                closedDay && holidayName != null -> Text("F", style = MaterialTheme.typography.labelSmall, color = content)
+                closedDay && weekend -> Text("×", style = MaterialTheme.typography.labelSmall, color = content)
                 else -> Box(Modifier.size(3.dp))
             }
         }
@@ -535,7 +539,7 @@ private fun shiftCount(count: Int) = when (count) {
 }
 
 @Composable
-private fun EmptyAgendaDay(date: LocalDate, today: LocalDate) {
+private fun EmptyAgendaDay(date: LocalDate, today: LocalDate, anyContinuous: Boolean = false) {
     val holidayName = holiday(date)
     Panel {
         Text(
@@ -546,7 +550,7 @@ private fun EmptyAgendaDay(date: LocalDate, today: LocalDate) {
         if (date == today) Text("Hoje", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         if (holidayName != null) Text("Feriado · $holidayName")
         Text(
-            if (openDay(date)) shiftCount(0) else "Centro de saúde encerrado",
+            if (anyContinuous || openDay(date)) shiftCount(0) else "Centro de saúde encerrado",
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }

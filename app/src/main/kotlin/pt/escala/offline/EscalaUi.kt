@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import escala.PresetRegistry
 import escala.Shift
 import java.math.BigDecimal
 import java.time.*
@@ -110,7 +111,11 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
     onDemo: (DemoScenario) -> Unit, onRefresh: () -> Unit, onRates: (Long, Long) -> Unit, onCancelRefresh: () -> Unit = {},
     onPlace:(Int,PlacePreference)->Unit={_,_->},onPrice:(Int?,Long,LocalDate?,Boolean)->Unit={_,_,_,_->},onShift:(Shift,ShiftEdit)->Unit={_,_->},now:Instant=Instant.now(),
     appearance: AppAppearance = AppAppearance.LIGHT, onAppearance: (AppAppearance) -> Unit = {},
-    onConfigureSources: (List<ScheduleSourceInput>) -> Unit = {}) {
+    onConfigureSources: (List<ScheduleSourceInput>) -> Unit = {},
+    onNameForSlot: (Int, String) -> Unit = { slot, value ->
+        if (slot == 1) onNames(value, state.settings.name2) else if (slot == 2) onNames(state.settings.name1, value)
+    },
+    onAddPlace: (String, String?) -> Unit = { _, _ -> }) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var page by rememberSaveable { mutableStateOf("main") }
     var source by rememberSaveable { mutableStateOf<String?>(null) }
@@ -138,11 +143,12 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
     LaunchedEffect(state.saveFailures) {
         if (state.saveFailures > 0) snacks.showSnackbar("Não foi possível guardar as definições.")
     }
-    var pendingName1 by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingName2 by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(state.settings.name1, state.settings.name2, state.loading, pendingName1, pendingName2) {
-        if (pendingName1 != null && !state.loading && state.settings.name1 == pendingName1 && state.settings.name2 == pendingName2) {
-            pendingName1 = null; pendingName2 = null; snacks.showSnackbar("Nome guardado.")
+    var pendingNameSlot by rememberSaveable { mutableIntStateOf(0) }
+    var pendingNameValue by rememberSaveable { mutableStateOf<String?>(null) }
+    val currentPendingSlotName = if (pendingNameSlot > 0) state.settings.nameForSlot(pendingNameSlot) else ""
+    LaunchedEffect(currentPendingSlotName, state.loading, pendingNameSlot, pendingNameValue) {
+        if (pendingNameSlot > 0 && pendingNameValue != null && !state.loading && currentPendingSlotName == pendingNameValue) {
+            pendingNameSlot = 0; pendingNameValue = null; snacks.showSnackbar("Nome guardado.")
         }
     }
     val back: () -> Unit = {
@@ -173,7 +179,7 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
         else -> lastUpdate }
     val canRefresh = selectedShift == null && page != "sources" && !state.loading && !state.refreshing &&
         (state.hasOnlineSources || state.settings.synthetic || state.settings.scenario == DemoScenario.READ_ERROR) &&
-        !calendarState.busy && (1..2).any { state.settings.enabled("source-$it") }
+        !calendarState.busy && state.settings.placeSlots().any { state.settings.enabled("source-$it") }
     CompositionLocalProvider(LocalPlaceState provides state.settings.configuration()) {
     Scaffold(containerColor = MaterialTheme.colorScheme.background, snackbarHost = { SnackbarHost(snacks) },
         topBar = {
@@ -245,7 +251,10 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
                     if (tab == 2) changeCalendarMonth(it) else onMonth(it)
                     showMonth = false
                 }
-                editSource != 0 -> NameEditor(editSource, state.settings, { editSource = 0 }) { a, b -> pendingName1 = a.trim(); pendingName2 = b.trim(); onNames(a, b); editSource = 0 }
+                editSource != 0 -> NameEditor(editSource, state.settings, { editSource = 0 }) { newName ->
+                    pendingNameSlot = editSource; pendingNameValue = newName.trim()
+                    onNameForSlot(editSource, newName); editSource = 0
+                }
                 editingPlace!=0 -> savedEditors.SaveableStateProvider("place-$editingPlace") { PlaceEditor(state.settings,editingPlace,back,{onPlace(editingPlace,it); savedEditors.removeState("place-$editingPlace"); editingPlace=0},{editSource=editingPlace},{priceTarget=editingPlace},{googleColorFor=editingPlace}) }
                 source != null -> savedScreens.SaveableStateProvider("details-$source") {
                     WorkPlaceScreen(state, source!!, now, { selectedShift = it.stableId }, openCalendar)
@@ -276,6 +285,7 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
                 page == "notices" -> PersonalNoticesScreen(state)
                 page == "records" -> PrivateRecordsScreen(state) { selectedShift=it.stableId }
                 page == "tests" -> TestingScreen(state, { onDemo(it); tab = 0; page = "main" })
+                page == "add-place" -> AddPlaceScreen({ page = "main" }) { display, preset -> onAddPlace(display, preset); page = "main" }
                 page == "appearance" -> AppearanceScreen(appearance, onAppearance)
                 else -> SettingsScreen(state, appearance, { editingPlace = it }, { priceTarget=0 }, { page = it })
             }
@@ -291,9 +301,9 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
         }
     }
 }
-@Composable private fun NoticeCard(note: PersonalNotice) {
+@Composable private fun NoticeCard(note: PersonalNotice, settings: Settings) {
     Panel(warningColors()) {
-        Text(label(note.sourceId) + (note.date?.let { " · " + it.format(DateTimeFormatter.ofPattern("d MMMM", pt)) } ?: ""), style = MaterialTheme.typography.labelLarge)
+        Text(settings.placeName(note.sourceId) + (note.date?.let { " · " + it.format(DateTimeFormatter.ofPattern("d MMMM", pt)) } ?: ""), style = MaterialTheme.typography.labelLarge)
         Text(note.message, style = MaterialTheme.typography.bodyMedium)
     }
 }
@@ -327,10 +337,16 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
         item { PageTitle("Definições") }
         item { SettingsRow(R.drawable.ic_settings, "Tema da app", appearance.label, "open-appearance") { page("appearance") } }
         item { Text("LOCAIS", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        (1..2).forEach { i -> item {
+        state.settings.placeSlots().forEach { i -> item(key = "place-slot-$i") {
             val id = if (state.settings.synthetic) "demo-$i" else "source-$i"
             SettingsRow(R.drawable.ic_files,state.settings.placeName(id),if(state.settings.enabled(id)) "Ativo · nome, preço, localização e cores" else "Desativado · dados conservados","place-settings-$i",tint=placeColors(id).foreground) { edit(i) }
         } }
+        if (!state.settings.synthetic && state.settings.placeSlots().size < MAX_WORKPLACES) item {
+            OutlinedButton(
+                onClick = { page("add-place") },
+                modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget).testTag("add-place"),
+            ) { Text("Adicionar local") }
+        }
         item { Text("REMUNERAÇÃO", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         item { SettingsRow(R.drawable.ic_euro,"Preço por hora geral","${euros(BigDecimal.valueOf(rateOn(state.settings.configuration().globalRates,state.settings.month.atEndOfMonth()),2))} · usado nos locais sem preço próprio","edit-rates",action=rates) }
         item { Text("DADOS E PRIVACIDADE", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -398,25 +414,108 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
     }
 }
 
+@Composable private fun AddPlaceScreen(cancel: () -> Unit, add: (String, String?) -> Unit) {
+    var displayName by rememberSaveable { mutableStateOf("") }
+    var presetId by rememberSaveable { mutableStateOf<String?>(PresetRegistry.PRECISE_ULS_LOURES) }
+    LazyColumn(
+        Modifier.widthIn(max = ScreenSpacing.maxWidth).fillMaxSize().imePadding().testTag("add-place-screen"),
+        contentPadding = PaddingValues(ScreenSpacing.gutter),
+        verticalArrangement = Arrangement.spacedBy(ScreenSpacing.content),
+    ) {
+        item { PageTitle("Adicionar local", "Escolha uma instituição pré-configurada ou crie um local personalizado.") }
+        item {
+            Panel {
+                Text("Instituição / Unidade", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                Column(Modifier.selectableGroup()) {
+                    val options: List<Pair<String?, String>> = PresetRegistry.all.map { it.id to it.displayName } + (null to "Outro local (personalizado)")
+                    options.forEach { (id, title) ->
+                        val selected = presetId == id
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget)
+                                .selectable(selected, role = Role.RadioButton, onClick = { presetId = id })
+                                .testTag("add-preset-${id ?: "custom"}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected, onClick = null)
+                            Text(title, Modifier.padding(start = 12.dp))
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    displayName, { displayName = it },
+                    label = { Text("Nome de apresentação (opcional)") },
+                    placeholder = { Text(PresetRegistry.find(presetId)?.displayName ?: "Ex.: Hospital / Clínica") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("add-place-name"),
+                )
+                Button(
+                    onClick = { add(displayName.trim(), presetId) },
+                    enabled = displayName.length <= 80,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget).testTag("confirm-add-place"),
+                ) { Text("Adicionar local") }
+                OutlinedButton(onClick = cancel, modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget)) { Text("Cancelar") }
+            }
+        }
+    }
+}
+
 @Composable private fun SourceSettingsScreen(state: ScreenState, close: () -> Unit, save: (List<ScheduleSourceInput>) -> Unit) {
     val initialSaveCount = rememberSaveable { state.sourcesSaved }
-    val initialLink1 = rememberSaveable { state.sourceLinks.getOrNull(0).orEmpty() }
-    val initialLink2 = rememberSaveable { state.sourceLinks.getOrNull(1).orEmpty() }
-    val initialName1 = rememberSaveable { state.settings.name1 }
-    val initialName2 = rememberSaveable { state.settings.name2 }
-    var link1 by rememberSaveable { mutableStateOf(initialLink1) }
-    var link2 by rememberSaveable { mutableStateOf(initialLink2) }
-    var name1 by rememberSaveable { mutableStateOf(initialName1) }
-    var name2 by rememberSaveable { mutableStateOf(initialName2) }
+    val initialCount = rememberSaveable { maxOf(2, state.sourceLinks.size, state.settings.placeSlots().maxOrNull() ?: 2) }
+    var slotCount by rememberSaveable { mutableIntStateOf(initialCount) }
+    val initialLinks = remember(state.sourceLinks, initialCount) {
+        (0 until initialCount).map { state.sourceLinks.getOrNull(it).orEmpty() }
+    }
+    val initialNames = remember(state.settings, initialCount) {
+        (1..initialCount).map { state.settings.nameForSlot(it) }
+    }
+    val initialPresets = remember(state.settings, initialCount) {
+        (1..initialCount).map { state.settings.place("source-$it").presetId }
+    }
+    val links = remember { mutableStateListOf<String>().apply { addAll(initialLinks) } }
+    val names = remember { mutableStateListOf<String>().apply { addAll(initialNames) } }
+    val presets = remember { mutableStateListOf<String?>().apply { addAll(initialPresets) } }
+    while (links.size < slotCount) { links.add(""); names.add(""); presets.add(if (links.size == 3) PresetRegistry.PRECISE_ULS_LOURES else null) }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     LaunchedEffect(state.sourcesSaved) { if (state.sourcesSaved != initialSaveCount) close() }
-    val sources = listOf(ScheduleSourceInput(link1, name1), ScheduleSourceInput(link2, name2))
-    val changed = link1.trim() != initialLink1 || link2.trim() != initialLink2
+    val sources = (0 until slotCount).map { idx ->
+        val slot = idx + 1
+        val pid = presets[idx]
+        ScheduleSourceInput(
+            url = links[idx],
+            name = names[idx],
+            displayName = state.settings.place("source-$slot").name.ifBlank { PresetRegistry.find(pid)?.displayName.orEmpty() },
+            presetId = pid,
+        )
+    }
+    val changed = slotCount != initialCount ||
+        (0 until initialCount).any { links[it].trim() != initialLinks[it] || presets[it] != initialPresets[it] }
     LazyColumn(Modifier.widthIn(max = ScreenSpacing.maxWidth).fillMaxSize().imePadding().testTag("source-setup"),
         contentPadding = PaddingValues(ScreenSpacing.gutter), verticalArrangement = Arrangement.spacedBy(ScreenSpacing.content)) {
-        item { PageTitle("Configurar fontes", "Cole o link de leitura do ficheiro Excel de pelo menos um local. O link tem de abrir sem iniciar sessão.") }
-        item { SourceFields(1, link1, { link1 = it }, name1, { name1 = it }, initialName1.isBlank(), state.savingSources) }
-        item { SourceFields(2, link2, { link2 = it }, name2, { name2 = it }, initialName2.isBlank(), state.savingSources) }
+        item { PageTitle("Configurar fontes", "Cole o link de leitura do ficheiro Excel (.xlsx ou .xlsb) de pelo menos um local. O link tem de abrir sem iniciar sessão.") }
+        items(slotCount, key = { "source-field-${it + 1}" }) { idx ->
+            val id = idx + 1
+            val askName = idx >= initialNames.size || initialNames[idx].isBlank()
+            SourceFields(
+                id = id,
+                title = state.settings.placeName("source-$id"),
+                link = links[idx],
+                onLink = { links[idx] = it },
+                name = names[idx],
+                onName = { names[idx] = it },
+                presetId = presets[idx],
+                onPreset = { presets[idx] = it },
+                askName = askName,
+                saving = state.savingSources,
+            )
+        }
+        if (slotCount < MAX_WORKPLACES) item {
+            OutlinedButton(
+                onClick = { slotCount++ },
+                enabled = !state.savingSources,
+                modifier = Modifier.fillMaxWidth().heightIn(min = ScreenSpacing.touchTarget).testTag("add-source"),
+            ) { Text("Adicionar outra fonte") }
+        }
         item {
             Button(onClick = { focus.clearFocus(); save(sources) }, enabled = !state.savingSources && changed && validScheduleSources(sources),
                 modifier = Modifier.testTag("save-sources")) { Text(if (state.savingSources) "A guardar…" else "Guardar e obter escalas") }
@@ -424,11 +523,34 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
     }
 }
 
-@Composable private fun SourceFields(id: Int, link: String, onLink: (String) -> Unit, name: String, onName: (String) -> Unit,
-                                     askName: Boolean, saving: Boolean) {
+@Composable private fun SourceFields(
+    id: Int,
+    title: String,
+    link: String,
+    onLink: (String) -> Unit,
+    name: String,
+    onName: (String) -> Unit,
+    presetId: String?,
+    onPreset: (String?) -> Unit,
+    askName: Boolean,
+    saving: Boolean,
+) {
     val invalidLink = link.isNotBlank() && !isSharePointLink(link.trim())
+    var presetMenu by remember { mutableStateOf(false) }
     Panel {
-        Text(label("source-$id"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+        Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+        Box {
+            val presetLabel = PresetRegistry.find(presetId)?.displayName ?: "Legenda na folha (padrão)"
+            OutlinedButton(onClick = { presetMenu = true }, enabled = !saving, modifier = Modifier.fillMaxWidth().testTag("source-preset-$id")) {
+                Text("Modelo: $presetLabel")
+            }
+            DropdownMenu(presetMenu, onDismissRequest = { presetMenu = false }) {
+                DropdownMenuItem(text = { Text("Legenda na folha (padrão)") }, onClick = { onPreset(null); presetMenu = false })
+                PresetRegistry.all.forEach { preset ->
+                    DropdownMenuItem(text = { Text(preset.displayName) }, onClick = { onPreset(preset.id); presetMenu = false })
+                }
+            }
+        }
         OutlinedTextField(link, onLink, Modifier.fillMaxWidth().testTag("source-link-$id"), enabled = !saving, singleLine = true,
             label = { Text("Link do Excel") }, isError = invalidLink,
             supportingText = if (invalidLink) ({ Text("Use um link HTTPS do SharePoint ou OneDrive.") }) else null,
@@ -442,7 +564,7 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
         item { PageTitle("A minha escala", "Informações relativas aos seus turnos de ${state.settings.month.format(monthFormat)}.") }
         val notes = personalNotices(state.snapshot, state.settings.month)
         if (notes.isEmpty()) item { Text("Não há informações adicionais sobre os seus turnos neste mês.") }
-        notes.forEach { note -> item { NoticeCard(note) } }
+        notes.forEach { note -> item { NoticeCard(note, state.settings) } }
     }
 }
 @Composable private fun TestingScreen(state: ScreenState, select: (DemoScenario) -> Unit) {
@@ -482,15 +604,17 @@ internal data class PlaceColors(val foreground: Color, val background: Color)
         }
     }
 }
-@Composable private fun NameEditor(source: Int, settings: Settings, dismiss: () -> Unit, save: (String, String) -> Unit) {
-    var name by rememberSaveable(source) { mutableStateOf(if (source == 1) settings.name1 else settings.name2) }
+@Composable private fun NameEditor(source: Int, settings: Settings, dismiss: () -> Unit, save: (String) -> Unit) {
+    var name by rememberSaveable(source) { mutableStateOf(settings.nameForSlot(source)) }
+    val trimmed = name.trim()
+    val valid = trimmed.isNotBlank() && trimmed.length <= MAX_NAME_LENGTH
     LazyColumn(Modifier.widthIn(max = ScreenSpacing.maxWidth).fillMaxSize().imePadding(), contentPadding = PaddingValues(ScreenSpacing.gutter), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item { PageTitle("Nome na escala",settings.placeName(if(settings.synthetic) "demo-$source" else "source-$source")) }
         item {
             Panel {
-                OutlinedTextField(name, { name = it }, label = { Text("Nome exato") }, isError = name.isBlank(), supportingText = { Text(if (name.isBlank()) "Introduza um nome." else "Use o nome exato tal como aparece na escala.") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("name-input"))
+                OutlinedTextField(name, { name = it }, label = { Text("Nome exato") }, isError = !valid, supportingText = { Text(when { trimmed.isBlank() -> "Introduza um nome."; trimmed.length > MAX_NAME_LENGTH -> "O nome pode ter no máximo $MAX_NAME_LENGTH caracteres."; else -> "Use o nome exato tal como aparece na escala." }) }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("name-input"))
 
-                Button(onClick = { if (source == 1) save(name, settings.name2) else save(settings.name1, name) }, enabled = name.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Guardar") }
+                Button(onClick = { save(trimmed) }, enabled = valid, modifier = Modifier.fillMaxWidth()) { Text("Guardar") }
                 TextButton(onClick = dismiss) { Text("Cancelar") }
             }
         }
