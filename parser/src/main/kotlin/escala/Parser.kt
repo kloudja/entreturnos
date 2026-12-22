@@ -82,6 +82,23 @@ private fun month(value: String): YearMonth? {
 private fun textDate(text: String): LocalDate? = listOf("d/M/uuuu", "d-M-uuuu", "d.M.uuuu", "uuuu-MM-dd").firstNotNullOfOrNull {
     runCatching { LocalDate.parse(text.trim(), DateTimeFormatter.ofPattern(it).withResolverStyle(java.time.format.ResolverStyle.STRICT)) }.getOrNull()
 }
+
+private val ptWeekdayInitials = listOf("s", "t", "q", "q", "s", "s", "d") // Monday first.
+
+/** A copied year label is safe to disregard only where every aligned weekday supports the tab year. */
+private fun Sheet.hasMatchingWeekdayGrid(month: YearMonth, weekdayRow: Int, cellsByRow: Map<Int, List<Cell>>): Boolean {
+    val weekdays = cellsByRow[weekdayRow]?.associateBy { column(it.ref) } ?: return false
+    val days = cellsByRow[weekdayRow + 1]?.associateBy { column(it.ref) } ?: return false
+    return (1..month.lengthOfMonth()).all { day ->
+        val weekday = weekdays[day + 1] ?: return@all false
+        val dayCell = days[day + 1] ?: return@all false
+        val expected = ptWeekdayInitials[month.atDay(day).dayOfWeek.value - 1]
+        !weekday.formula && !dayCell.formula && !dayCell.dateStyle &&
+            normalizeName(weekday.text) == expected && dayCell.text.toIntOrNull() == day &&
+            !merged(weekday.ref) && !merged(dayCell.ref)
+    }
+}
+
 private data class Legend(val start: LocalTime, val end: LocalTime, val ref: String)
 private val clock = "(\\d{1,2})[:hH](\\d{2})?"
 private val singleLetterLegendPattern = Regex("^\\s*([A-Z])\\s*[-:–]\\s*$clock\\s*(?:às|as|[-–])\\s*$clock\\s*$", RegexOption.IGNORE_CASE)
@@ -180,12 +197,24 @@ class ScheduleParser {
             if (sheet.hidden) w(null, "HIDDEN_SHEET_INCLUDED")
             val people = sheet.cells.filter { column(it.ref) == 1 && !it.formula && normalizeName(it.text) in acceptedNames }
             matches += people.size
-            val metadata = sheet.cells.filter { column(it.ref) == 1 && row(it.ref) <= 2 }
-            val candidates = listOfNotNull(month(sheet.name)) + metadata.mapNotNull { if (it.formula) null else month(it.text) }
-            if (!config.allowMultiMonthHeader && candidates.distinct().size != 1) {
-                w(null, "MONTH_MISSING_OR_CONFLICT", people.isNotEmpty()); continue
+            val cellsByRow by lazy { sheet.cells.groupBy { row(it.ref) } }
+            val tabMonth = month(sheet.name)
+            val monthLabels = sheet.cells.filter { column(it.ref) == 1 && row(it.ref) <= 2 && !it.formula }
+                .mapNotNull { cell -> month(cell.text)?.let { cell to it } }
+            val candidates = (listOfNotNull(tabMonth) + monthLabels.map { it.second }).distinct()
+            var ym = candidates.singleOrNull()
+            var corroboratedHeaderRow: Int? = null
+            if (!config.allowMultiMonthHeader && ym == null) {
+                val printedLabel = monthLabels.singleOrNull()
+                if (tabMonth == null || printedLabel == null ||
+                    tabMonth.month != printedLabel.second.month ||
+                    tabMonth.atDay(1).dayOfWeek == printedLabel.second.atDay(1).dayOfWeek ||
+                    !sheet.hasMatchingWeekdayGrid(tabMonth, row(printedLabel.first.ref), cellsByRow)) {
+                    w(null, "MONTH_MISSING_OR_CONFLICT", people.isNotEmpty()); continue
+                }
+                ym = tabMonth
+                corroboratedHeaderRow = row(printedLabel.first.ref) + 1
             }
-            val ym = candidates.distinct().singleOrNull()
             sheetMonth = ym
             if (people.isEmpty()) {
                 w(null, "PERSON_NOT_FOUND_IN_SHEET", true)
@@ -261,16 +290,23 @@ class ScheduleParser {
             fun dayLike(c: Cell): Boolean = !c.formula && (c.text.toIntOrNull() != null || c.dateStyle ||
                 Regex("\\d{1,4}[/.-]\\d{1,2}[/.-]\\d{1,4}").matches(c.text.trim()))
             // Detect repeated day rows per block; column A is the observed person-label column, never a day.
-            val headers = sheet.cells.groupBy { row(it.ref) }.filterValues { cells ->
-                val resolvedDates = cells.filter { column(it.ref) > 1 && dayLike(it) }.mapNotNull { headerDate(it) }
+            // While resolving a conflict, look for partial competing grids inside the calendar columns too.
+            val lastHeaderColumn = if (corroboratedHeaderRow != null && ym != null) ym.lengthOfMonth() + 1 else Int.MAX_VALUE
+            val headers = cellsByRow.filterValues { cells ->
+                val resolvedDates = cells.filter { column(it.ref) > 1 && dayLike(it) }
+                    .mapNotNull { cell -> headerDate(cell)?.let { column(cell.ref) to it } }
                 if (config.allowMultiMonthHeader && ym == null) {
-                    resolvedDates.distinct().size >= 3
+                    resolvedDates.map { it.second }.distinct().size >= 3
                 } else {
-                    val days = resolvedDates.map { it.dayOfMonth }
-                    days.distinct().size >= 3 && listOf(1, 2, 3).all { it in days }
+                    val days = resolvedDates.map { it.second.dayOfMonth }.toSet()
+                    listOf(1, 2, 3).all { it in days } || (corroboratedHeaderRow != null &&
+                        resolvedDates.filter { it.first <= lastHeaderColumn }.map { it.second.dayOfMonth }.distinct().size >= 3)
                 }
             }.toSortedMap()
             if (headers.isEmpty()) { w(null, "DAY_HEADER_MISSING", people.isNotEmpty()); continue }
+            val uncorroboratedHeaders = if (corroboratedHeaderRow == null || ym == null) emptySet() else {
+                headers.keys.filter { it != corroboratedHeaderRow && !sheet.hasMatchingWeekdayGrid(ym, it - 1, cellsByRow) }.toSet()
+            }
 
             // Map each header row to its active sub-unit header (e.g. UCSP Mealhada / Caneças / Urmeira) if enabled.
             val subUnitByHeaderRow: Map<Int, String?> = if (!config.trackSubUnitBlocks) emptyMap() else {
@@ -288,7 +324,7 @@ class ScheduleParser {
                 mapped
             }
 
-            val datesByRow = headers.mapValues { (_, cells) ->
+            val datesByRow = headers.filterKeys { it !in uncorroboratedHeaders }.mapValues { (_, cells) ->
                 cells.firstOrNull { column(it.ref) == 1 && it.numeric && it.text.isNotBlank() }?.let { w(it.ref, "NUMERIC_PERSON_COLUMN_HEADER") }
                 val valid = mutableMapOf<Int, Pair<LocalDate, String>>()
                 cells.filter { column(it.ref) > 1 && dayLike(it) }.forEach { c ->
@@ -320,6 +356,7 @@ class ScheduleParser {
                 if (sheet.merged(person.ref)) { pw(person.ref, "MERGED_PERSON"); continue }
                 val headerRow = headers.keys.lastOrNull { it < row(person.ref) }
                 if (headerRow == null) { pw(person.ref, "PERSON_WITHOUT_HEADER"); continue }
+                if (headerRow in uncorroboratedHeaders) { pw(person.ref, "MONTH_MISSING_OR_CONFLICT"); continue }
                 if (headerRow in ambiguousHeaders) { pw(person.ref, "AMBIGUOUS_PERSON_MATCH"); continue }
                 if (row(person.ref) in quarantinedPersonRows) continue
                 val dates = datesByRow.getValue(headerRow)

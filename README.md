@@ -1,6 +1,6 @@
 # EntreTurnos
 
-EntreTurnos helps Portuguese healthcare professionals turn a rota into a personal calendar and estimate gross earnings. Android 0.5.10 reads SharePoint XLSX files for Alhandra and Forte da Casa, works offline and exports selected shifts to a writable Google calendar on the device. Loures needs a representative import test. iOS, account-based profiles, portable backup and universal document import are development targets.
+EntreTurnos helps Portuguese healthcare professionals turn a rota into a personal calendar and estimate gross earnings. Android 0.5.14 reads SharePoint spreadsheets and SISQUAL PDF rosters, works offline and exports selected shifts to a writable Google calendar on the device. iOS, account-based profiles, portable backup and universal document import are development targets.
 
 | When you need to… | Read |
 | --- | --- |

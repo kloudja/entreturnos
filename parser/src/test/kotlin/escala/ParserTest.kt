@@ -204,6 +204,63 @@ fun main(args: Array<String>) {
         checkWarning(parse(s.copy(title="Sem mês",cells=s.cells - "A2")),"MONTH_MISSING_OR_CONFLICT")
         check(parse(base("05/2032")).shifts.single().localDate.monthValue == 5)
     }
+    test("a complete weekday grid corroborates a renamed sheet with a copied year label") {
+        val weekdays = (1..31).associate { day ->
+            "${col(day + 1)}2" to "SSDSTQQ"[(day - 1) % 7].toString()
+        }
+        val sheet = base("Janeiro 2027", mapOf("I4" to "A/B")).let {
+            it.copy(cells = it.cells + weekdays + ("A2" to "Janeiro 2026"))
+        }
+        val recovered = parse(sheet)
+        check(recovered.shifts.map { it.localDate }.distinct() == listOf(LocalDate.of(2027, 1, 8)))
+        check(recovered.shifts.map { it.workedMinutes } == listOf(270L, 270L))
+        check(recovered.warnings.none { it.code == "MONTH_MISSING_OR_CONFLICT" })
+        val empty = parse(sheet.copy(cells = sheet.cells - "I4"))
+        check(empty.matchedRows == 1 && empty.shifts.isEmpty())
+        check(empty.warnings.none { it.code == "MONTH_MISSING_OR_CONFLICT" })
+
+        val uncertain = listOf(
+            sheet.copy(cells = sheet.cells - "AF2"),
+            sheet.copy(cells = sheet.cells + ("D2" to "S")),
+            sheet.copy(cells = sheet.cells + ("D3" to "4")),
+            sheet.copy(formulas = setOf("B2")),
+            sheet.copy(merges = listOf("B2:C2")),
+            sheet.copy(title = "Janeiro 2028"),
+            sheet.copy(cells = sheet.cells + ("A2" to "Fevereiro 2027")),
+            sheet.copy(cells = sheet.cells + ("A2" to "Janeiro 2021")), // Both candidates match the grid.
+        )
+        for ((index, candidate) in uncertain.withIndex()) {
+            val result = parse(candidate)
+            check(result.shifts.isEmpty()) { "Unexpected shift in uncorroborated case $index" }
+            checkWarning(result, "MONTH_MISSING_OR_CONFLICT")
+        }
+        val otherPerson = explicit.copy(exactName = "Pessoa Outro Bloco")
+        for (startDay in listOf(1, 4)) {
+            val otherHeader = (startDay..31).associate { "${col(it + 1)}11" to "$it" }
+            val twoBlocks = sheet.copy(cells = sheet.cells + otherHeader + mapOf("A12" to otherPerson.exactName, "I12" to "B"))
+            check(parse(twoBlocks).shifts == recovered.shifts)
+            val uncertainBlock = parse(twoBlocks, otherPerson)
+            check(uncertainBlock.shifts.isEmpty())
+            checkWarning(uncertainBlock, "MONTH_MISSING_OR_CONFLICT")
+            if (startDay == 1) {
+                val otherWeekdays = weekdays.mapKeys { (ref, _) -> ref.dropLast(1) + "10" }
+                val verifiedBlock = parse(twoBlocks.copy(cells = twoBlocks.cells + otherWeekdays), otherPerson)
+                check(verifiedBlock.shifts.single().localDate == LocalDate.of(2027, 1, 8))
+            }
+        }
+        val offsetHeader = mapOf("AF11" to "1", "AG11" to "2", "AH11" to "3", "A12" to otherPerson.exactName, "AF12" to "B")
+        val offsetBlock = parse(sheet.copy(cells = sheet.cells + offsetHeader), otherPerson)
+        check(offsetBlock.shifts.isEmpty())
+        checkWarning(offsetBlock, "MONTH_MISSING_OR_CONFLICT")
+    }
+    test("a copied year label can also be resolved across a leap-year boundary") {
+        val weekdays = (1..29).associate { day ->
+            "${col(day + 1)}2" to "TQQSSDS"[(day - 1) % 7].toString()
+        }
+        val sheet = base("Fevereiro 2028", mapOf("AD4" to "A"))
+        val result = parse(sheet.copy(cells = sheet.cells + weekdays + ("A2" to "Fevereiro 2027") - setOf("AE3", "AF3")))
+        check(result.shifts.single().localDate == LocalDate.of(2028, 2, 29))
+    }
     test("serial dates, 1900 leap bug, 1904 epoch, PT date formats and styles") {
         check(excelDate("60",false) == null && excelDate("61",false) == LocalDate.of(1900,3,1))
         check(excelDate("0",true) == LocalDate.of(1904,1,1) && excelDate("1.5",false) == null)
